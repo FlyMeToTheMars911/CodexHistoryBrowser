@@ -10,7 +10,7 @@ const PROCESS_PHASES = new Set(['commentary', 'analysis']);
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text', 'Text']);
 const IMAGE_PART_TYPES = new Set(['image', 'localImage', 'local_image', 'input_image', 'output_image', 'image_url']);
 const MARKDOWN_IMAGE_START = /^!\[(?:\\.|[^\\\]])*\]\(\s*<?/;
-const state = {page: 1, pageSize: 20, query: null, listRequest: 0, detailVersion: 0, detail: null, items: [], cursor: -1, more: false, detailBusy: false, exporting: false, exportResult: null, indexWasRunning: false};
+const state = {page: 1, pageSize: 20, query: null, listRequest: 0, detailVersion: 0, detail: null, items: [], cursor: -1, more: false, detailBusy: false, detailRequest: null, exporting: false, exportResult: null, indexWasRunning: false};
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const formatTime = seconds => seconds ? new Date(seconds * 1000).toLocaleString('zh-CN', {year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '—';
 const toolNames = {commandExecution:'命令执行',fileChange:'文件修改',reasoning:'思考记录',webSearch:'网页检索',contextCompaction:'上下文整理',subAgentActivity:'子代理活动',mcpToolCall:'工具调用',dynamicToolCall:'动态工具',imageView:'查看图片',imageGeneration:'生成图片',plan:'执行计划',collabAgentToolCall:'协作调用'};
@@ -36,9 +36,10 @@ function post(path, payload) {
   });
 }
 function notify(message) { $('#toast').textContent=message; $('#toast').hidden=false; clearTimeout(notify.timer); notify.timer=setTimeout(()=>$('#toast').hidden=true,3000); }
+const literalPattern = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function highlight(text, query) {
   if (!query) return escapeHTML(text);
-  const expression = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const expression = new RegExp(literalPattern(query), 'gi');
   let cursor=0, html='';
   for (const match of String(text).matchAll(expression)) { html+=escapeHTML(text.slice(cursor,match.index))+'<mark>'+escapeHTML(match[0])+'</mark>'; cursor=match.index+match[0].length; }
   return html+escapeHTML(String(text).slice(cursor));
@@ -48,7 +49,7 @@ function imagesOf(item) {
 }
 function imagePreview(image) {
   const alt = escapeHTML(image.alt || '会话图片');
-  return `<span class="record-image"><img src="${escapeHTML(image.url)}" alt="${alt}" loading="lazy" decoding="async"><span class="attachment-note" hidden>图片暂不可用 · ${alt}</span></span>`;
+  return `<span class="record-image"><button type="button" class="record-image-button" aria-label="放大查看：${alt}" aria-haspopup="dialog"><img src="${escapeHTML(image.url)}" alt="${alt}" loading="lazy" decoding="async"></button><span class="attachment-note" hidden>图片暂不可用 · ${alt}</span></span>`;
 }
 function appendImages(node, images, shown=new Set()) {
   for (const image of images) {
@@ -205,16 +206,314 @@ function renderItems(items) {
   }
   $('#messages').append(fragment);state.items.push(...items);
 }
-$('#messages').addEventListener('error', event => {
-  if (!event.target.matches('.record-image img')) return;
-  event.target.hidden = true;
-  event.target.nextElementSibling.hidden = false;
+const messages = $('#messages');
+const imageContextMenu = $('#image-context-menu');
+const enlargeImage = $('#enlarge-image');
+const imageViewer = $('#image-viewer');
+const imageStage = $('#image-viewer-stage');
+const imagePicture = $('#image-viewer-picture');
+const imageStatus = $('#image-viewer-status');
+const imageZoom = $('#image-zoom');
+const FIT_IMAGE = 'fit';
+const IMAGE_MENU_INSET = 8;
+const IMAGE_KEYS = {contextMenu: 'ContextMenu', f10: 'F10', escape: 'Escape', tab: 'Tab'};
+let imageMenuSource = null;
+
+function closeImageMenu(restoreFocus=false) {
+  if (!imageMenuSource) return;
+  if (restoreFocus) imageMenuSource.focus({preventScroll: true});
+  imageContextMenu.hidden = true;
+  imageMenuSource = null;
+}
+function showImageMenu(source, x, y) {
+  imageMenuSource = source;
+  imageContextMenu.hidden = false;
+  const maxX = document.documentElement.clientWidth - imageContextMenu.offsetWidth - IMAGE_MENU_INSET;
+  const maxY = document.documentElement.clientHeight - imageContextMenu.offsetHeight - IMAGE_MENU_INSET;
+  imageContextMenu.style.left = `${Math.max(IMAGE_MENU_INSET, Math.min(x, maxX))}px`;
+  imageContextMenu.style.top = `${Math.max(IMAGE_MENU_INSET, Math.min(y, maxY))}px`;
+  enlargeImage.focus({preventScroll: true});
+}
+function updateImageZoom() {
+  const fit = imageZoom.value === FIT_IMAGE;
+  imagePicture.classList.toggle('fit', fit);
+  imagePicture.style.width = fit ? '' : `${imagePicture.naturalWidth * Number(imageZoom.value) / 100}px`;
+}
+function openImageViewer(source) {
+  const image = source.querySelector('img');
+  closeImageMenu();
+  source.focus({preventScroll: true});
+  imageZoom.value = FIT_IMAGE;
+  imagePicture.hidden = true;
+  imagePicture.alt = image.alt;
+  imageStatus.textContent = '正在加载图片…';
+  imageStatus.hidden = false;
+  imageViewer.showModal();
+  imageStage.scrollTo(0, 0);
+  imagePicture.src = image.getAttribute('src');
+}
+messages.addEventListener('error', event => {
+  const source = event.target.closest('.record-image-button');
+  if (!source) return;
+  if (imageMenuSource === source) closeImageMenu();
+  source.hidden = true;
+  source.nextElementSibling.hidden = false;
 }, true);
+messages.addEventListener('click', event => {
+  const source = event.target.closest('.record-image-button');
+  if (source) openImageViewer(source);
+});
+messages.addEventListener('contextmenu', event => {
+  const source = event.target.closest('.record-image-button');
+  if (!source) return;
+  event.preventDefault();
+  showImageMenu(source, event.clientX, event.clientY);
+});
+messages.addEventListener('keydown', event => {
+  const source = event.target.closest('.record-image-button');
+  if (!source || (event.key !== IMAGE_KEYS.contextMenu && !(event.shiftKey && event.key === IMAGE_KEYS.f10))) return;
+  event.preventDefault();
+  const rect = source.getBoundingClientRect();
+  showImageMenu(source, rect.left, rect.bottom);
+});
+imageContextMenu.addEventListener('keydown', event => {
+  if (event.key === IMAGE_KEYS.escape) {
+    event.preventDefault();
+    closeImageMenu(true);
+  } else if (event.key === IMAGE_KEYS.tab) {
+    closeImageMenu(true);
+  }
+});
+enlargeImage.addEventListener('click', () => {
+  if (imageMenuSource) openImageViewer(imageMenuSource);
+});
+document.addEventListener('pointerdown', event => {
+  if (!imageContextMenu.hidden && !imageContextMenu.contains(event.target)) closeImageMenu(true);
+});
+dialog.addEventListener('wheel', () => closeImageMenu(true), {passive: true});
+window.addEventListener('resize', () => closeImageMenu(true));
+dialog.addEventListener('close', () => {
+  closeImageMenu();
+  if (imageViewer.open) imageViewer.close();
+});
+$('#close-image-viewer').addEventListener('click', () => imageViewer.close());
+imageViewer.addEventListener('click', event => {
+  if (event.target !== imageViewer) return;
+  const rect = imageViewer.getBoundingClientRect();
+  if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) imageViewer.close();
+});
+imageViewer.addEventListener('close', () => {
+  if (!imageViewer.open) imagePicture.removeAttribute('src');
+});
+imageZoom.addEventListener('change', updateImageZoom);
+imagePicture.addEventListener('load', () => {
+  updateImageZoom();
+  imageStatus.hidden = true;
+  imagePicture.hidden = false;
+});
+imagePicture.addEventListener('error', () => {
+  imagePicture.hidden = true;
+  imageStatus.textContent = '图片暂不可用';
+  imageStatus.hidden = false;
+});
+const conversation = $('#conversation');
+const showTools = $('#show-tools');
+const detailFind = $('#detail-find');
+const detailFindToggle = $('#toggle-detail-find');
+const detailFindQuery = $('#detail-find-query');
+const detailFindStatus = $('#detail-find-status');
+const detailFindPrevious = $('#detail-find-prev');
+const detailFindNext = $('#detail-find-next');
+const FIND_MATCH = 'detail-find-match';
+const FIND_ACTIVE = 'detail-find-active';
+const FIND_DELAY_MS = 150;
+const FIND_KEYS = {find: 'f', enter: 'Enter', escape: 'Escape'};
+const FIND_BLOCKS = '.prose :is(p, h2, h3, h4, li, blockquote, th, td, .code-wrap pre), .tool > summary, .tool[open] .tool-output, .message .raw-json[open] > pre, .tool[open] .raw-json[open] > pre';
+let findTimer;
+let findVersion = 0;
+let findQuery = '';
+let findMatches = [];
+let findIndex = 0;
+
+function detailFindRanges(block, pattern) {
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE || node.tagName === 'BR') return NodeFilter.FILTER_ACCEPT;
+      return node.hidden ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+    }
+  });
+  const textNodes = [];
+  let text = '';
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (node.length) textNodes.push({node, start: text.length, end: text.length + node.length});
+      text += node.data;
+    } else {
+      text += '\n';
+    }
+  }
+  const ranges = [];
+  let nodeIndex = 0;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    while (textNodes[nodeIndex].end <= start) nodeIndex++;
+    const first = textNodes[nodeIndex];
+    while (textNodes[nodeIndex].end < end) nodeIndex++;
+    const last = textNodes[nodeIndex];
+    const range = document.createRange();
+    range.setStart(first.node, start - first.start);
+    range.setEnd(last.node, end - last.start);
+    ranges.push(range);
+  }
+  return ranges;
+}
+
+function clearDetailFindMatches() {
+  CSS.highlights.delete(FIND_MATCH);
+  CSS.highlights.delete(FIND_ACTIVE);
+  findMatches = [];
+  findIndex = 0;
+  detailFindPrevious.disabled = true;
+  detailFindNext.disabled = true;
+}
+
+function revealDetailFindMatch(range) {
+  const inner = range.startContainer.parentElement.closest('pre, table');
+  for (const area of inner ? [inner, conversation] : [conversation]) {
+    const match = range.getBoundingClientRect();
+    const bounds = area.getBoundingClientRect();
+    const left = match.left < bounds.left || match.right > bounds.right ? match.left - bounds.left - area.clientWidth / 3 : 0;
+    const top = match.top < bounds.top || match.bottom > bounds.bottom ? match.top - bounds.top - area.clientHeight / 3 : 0;
+    if (left || top) area.scrollBy({left, top, behavior: 'instant'});
+  }
+}
+
+function selectDetailFindMatch(index, reveal) {
+  findIndex = index;
+  const range = findMatches[index];
+  const active = new Highlight(range);
+  active.priority = 1;
+  CSS.highlights.set(FIND_ACTIVE, active);
+  detailFindStatus.textContent = `第 ${index + 1} / ${findMatches.length} 处`;
+  if (reveal) revealDetailFindMatch(range);
+}
+
+async function refreshDetailFind(version) {
+  const query = detailFindQuery.value;
+  const oldMatch = query === findQuery ? findMatches[findIndex] : null;
+  clearDetailFindMatches();
+  detailFindStatus.textContent = '';
+  detailFindStatus.title = '';
+  if (!query.trim()) return;
+
+  let partial = false;
+  if (state.detailBusy || state.more) {
+    detailFindStatus.textContent = '正在载入完整会话…';
+    try {
+      if (state.detailBusy) await state.detailRequest;
+      if (version !== findVersion) return;
+      if (state.more) await loadDetail(true);
+    } catch {
+      partial = true;
+    }
+    if (version !== findVersion) return;
+  }
+
+  findQuery = query;
+  const pattern = new RegExp(literalPattern(query), 'giu');
+  for (const block of messages.querySelectorAll(FIND_BLOCKS)) {
+    if (!showTools.checked && block.closest('.process')) continue;
+    for (const range of detailFindRanges(block, pattern)) findMatches.push(range);
+  }
+  if (findMatches.length) {
+    const matches = new Highlight();
+    for (const range of findMatches) matches.add(range);
+    CSS.highlights.set(FIND_MATCH, matches);
+    const oldIndex = oldMatch ? findMatches.findIndex(range =>
+      range.startContainer === oldMatch.startContainer && range.startOffset === oldMatch.startOffset) : -1;
+    detailFindPrevious.disabled = false;
+    detailFindNext.disabled = false;
+    selectDetailFindMatch(Math.max(oldIndex, 0), oldIndex < 0);
+  } else {
+    detailFindStatus.textContent = '未找到匹配';
+  }
+  detailFindStatus.title = partial ? '部分会话内容加载失败，仅查找已加载内容' : '';
+}
+
+function scheduleDetailFind() {
+  if (detailFind.hidden) return;
+  clearTimeout(findTimer);
+  const version = ++findVersion;
+  findTimer = setTimeout(() => refreshDetailFind(version), FIND_DELAY_MS);
+}
+
+function closeDetailFind() {
+  if (detailFind.hidden) return;
+  clearTimeout(findTimer);
+  findVersion++;
+  detailFind.hidden = true;
+  detailFindToggle.setAttribute('aria-expanded', 'false');
+  clearDetailFindMatches();
+}
+
+function openDetailFind() {
+  closeImageMenu();
+  detailFind.hidden = false;
+  detailFindToggle.setAttribute('aria-expanded', 'true');
+  detailFindQuery.focus();
+  detailFindQuery.select();
+  scheduleDetailFind();
+}
+
+function stepDetailFind(offset) {
+  if (!findMatches.length || detailFindQuery.value !== findQuery) return;
+  const count = findMatches.length;
+  selectDetailFindMatch((findIndex + offset + count) % count, true);
+}
+
+detailFindToggle.addEventListener('click', () => {
+  if (detailFind.hidden) openDetailFind();
+  else closeDetailFind();
+});
+$('#close-detail-find').addEventListener('click', () => {
+  closeDetailFind();
+  detailFindToggle.focus();
+});
+detailFindQuery.addEventListener('input', event => {
+  if (!event.isComposing) scheduleDetailFind();
+});
+detailFindQuery.addEventListener('compositionend', scheduleDetailFind);
+detailFindQuery.addEventListener('keydown', event => {
+  if (!event.isComposing && event.key === FIND_KEYS.enter) {
+    event.preventDefault();
+    stepDetailFind(event.shiftKey ? -1 : 1);
+  }
+});
+detailFind.addEventListener('submit', event => event.preventDefault());
+detailFindPrevious.addEventListener('click', () => stepDetailFind(-1));
+detailFindNext.addEventListener('click', () => stepDetailFind(1));
+messages.addEventListener('toggle', scheduleDetailFind, true);
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || !dialog.open || imageViewer.open) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === FIND_KEYS.find) {
+    event.preventDefault();
+    openDetailFind();
+  } else if (!detailFind.hidden && event.key === FIND_KEYS.escape) {
+    event.preventDefault();
+    closeDetailFind();
+    detailFindToggle.focus();
+  }
+});
+
 function updateExportButton() {
   exportButton.disabled = state.detailBusy || state.exporting || !state.items.length;
 }
-async function loadDetail(all=false) {
-  if(state.detailBusy)return;
+function loadDetail(all=false) {
+  if (!state.detailBusy) state.detailRequest = fetchDetail(all);
+  return state.detailRequest;
+}
+async function fetchDetail(all) {
   state.detailBusy=true;const version=state.detailVersion;$('#load-more').disabled=true;$('#load-all').disabled=true;updateExportButton();
   try {
     do {
@@ -246,6 +545,8 @@ async function loadDetail(all=false) {
 }
 async function openDetail(id) {
   state.detailVersion++;state.detail={id};state.items=[];state.cursor=-1;state.more=true;state.detailBusy=false;
+  closeDetailFind();
+  detailFindQuery.value = '';
   showExportResult();
   $('#messages').replaceChildren();$('#detail-title').textContent='正在加载会话…';$('#detail-meta').textContent='';$('#loaded-count').textContent='';$('#detail-state').className='state-box';$('#detail-state').textContent='正在读取完整内容…';$('#detail-state').hidden=false;$('#load-more').hidden=false;$('#load-all').hidden=false;
   if(!dialog.open)dialog.showModal();$('#conversation').scrollTop=0;
@@ -253,10 +554,13 @@ async function openDetail(id) {
   await loadDetail().catch(()=>{});
 }
 function closeDetail(){dialog.close();}
-dialog.addEventListener('close',()=>{state.detailVersion++;state.detailBusy=false;showExportResult();history.replaceState(null,'',location.pathname+location.search);});
+dialog.addEventListener('close',()=>{state.detailVersion++;state.detailBusy=false;closeDetailFind();showExportResult();history.replaceState(null,'',location.pathname+location.search);});
 $('#close-detail').addEventListener('click',closeDetail);
 dialog.addEventListener('click',event=>{if(event.target===dialog){const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)closeDetail();}});
-$('#show-tools').addEventListener('change',event=>$('#messages').classList.toggle('hide-tools',!event.target.checked));
+showTools.addEventListener('change', () => {
+  messages.classList.toggle('hide-tools', !showTools.checked);
+  scheduleDetailFind();
+});
 $('#load-more').addEventListener('click',()=>loadDetail().catch(()=>{}));$('#load-all').addEventListener('click',()=>loadDetail(true).catch(()=>{}));
 function imageMarker(markers, url) {
   if (!markers.has(url)) {

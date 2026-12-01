@@ -36,7 +36,27 @@
   </main>
   <dialog id="detail-dialog" aria-labelledby="detail-title">
     <div class="detail-shell">
-      <header class="detail-header"><div class="detail-title-row"><span class="eyebrow">CONVERSATION</span><button id="close-detail" class="icon-button" aria-label="关闭详情">✕</button></div><h2 id="detail-title">正在加载会话…</h2><div id="detail-meta" class="detail-meta"></div><div class="detail-toolbar"><label class="checkbox"><input type="checkbox" id="show-tools" checked> 显示工具与过程</label><button id="export" class="button secondary small">导出 Markdown</button></div></header>
+      <header class="detail-header">
+        <div class="detail-title-row"><span class="eyebrow">CONVERSATION</span><button id="close-detail" class="icon-button" aria-label="关闭详情">✕</button></div>
+        <h2 id="detail-title">正在加载会话…</h2>
+        <div id="detail-meta" class="detail-meta"></div>
+        <div class="detail-toolbar">
+          <label class="checkbox"><input type="checkbox" id="show-tools" autocomplete="off"> 显示工具与过程</label>
+          <div class="detail-toolbar-actions">
+            <button id="toggle-detail-find" type="button" class="button secondary small" aria-expanded="false" aria-controls="detail-find" aria-keyshortcuts="Control+F Meta+F">查找</button>
+            <button id="export" type="button" class="button secondary small">导出 Markdown</button>
+          </div>
+        </div>
+        <form id="detail-find" class="detail-find" role="search" aria-label="查找会话内容" hidden>
+          <input id="detail-find-query" type="search" aria-label="查找内容" placeholder="在此会话中查找" autocomplete="off" spellcheck="false">
+          <span id="detail-find-status" class="detail-find-status" role="status"></span>
+          <div class="detail-find-actions">
+            <button id="detail-find-prev" type="button" class="button secondary small" disabled>上一处</button>
+            <button id="detail-find-next" type="button" class="button secondary small" disabled>下一处</button>
+            <button id="close-detail-find" type="button" class="icon-button" aria-label="关闭查找">✕</button>
+          </div>
+        </form>
+      </header>
       <aside id="export-result" class="export-result" aria-label="导出结果" hidden>
         <div id="export-status" class="export-status" role="status"></div>
         <div id="export-path" class="export-path" hidden></div>
@@ -46,7 +66,32 @@
         </div>
         <div id="export-action-feedback" class="export-action-feedback" role="status" hidden></div>
       </aside>
-      <div id="conversation" class="conversation" tabindex="0"><div id="detail-state" class="state-box" role="status">正在读取完整内容…</div><div id="messages"></div><div id="detail-bottom" class="detail-bottom"><span id="loaded-count" class="muted"></span><button id="load-more" class="button secondary">加载更多</button><button id="load-all" class="button ghost">加载全部</button></div></div>
+      <div id="conversation" class="conversation" tabindex="0"><div id="detail-state" class="state-box" role="status">正在读取完整内容…</div><div id="messages" class="hide-tools"></div><div id="detail-bottom" class="detail-bottom"><span id="loaded-count" class="muted"></span><button id="load-more" class="button secondary">加载更多</button><button id="load-all" class="button ghost">加载全部</button></div></div>
+    </div>
+    <div id="image-context-menu" class="image-context-menu" role="menu" aria-label="图片操作" hidden>
+      <button id="enlarge-image" type="button" role="menuitem">放大查看</button>
+    </div>
+  </dialog>
+  <dialog id="image-viewer" aria-labelledby="image-viewer-title">
+    <div class="image-viewer-shell">
+      <header class="image-viewer-toolbar">
+        <h2 id="image-viewer-title">图片预览</h2>
+        <label for="image-zoom">缩放比例</label>
+        <select id="image-zoom" autofocus>
+          <option value="fit">适应窗口</option>
+          <option value="50">50%</option>
+          <option value="100">100%</option>
+          <option value="150">150%</option>
+          <option value="200">200%</option>
+          <option value="300">300%</option>
+          <option value="400">400%</option>
+        </select>
+        <button id="close-image-viewer" type="button" class="icon-button" aria-label="关闭图片预览">✕</button>
+      </header>
+      <div id="image-viewer-stage" class="image-viewer-stage" tabindex="0" role="region" aria-label="图片查看区">
+        <img id="image-viewer-picture" alt="" hidden>
+        <p id="image-viewer-status" class="image-viewer-status" role="status" hidden></p>
+      </div>
     </div>
   </dialog>
   <div id="toast" role="status" hidden></div>
