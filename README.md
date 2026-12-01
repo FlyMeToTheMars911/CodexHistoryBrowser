@@ -64,6 +64,7 @@ python server.py --port 8765 --no-browser
 - 项目优先读取 Codex 的真实项目关联，旧记录缺少关联时按工作目录归组。
 - 标题优先使用 Codex 的 `name`（显示名称），缺失时回退到 `title`；列表显示两行，详情保留完整标题。
 - 详情展示用户消息、助手回复、代码、表格和工具过程。工具输出可展开，每条记录可查看原始 JSON。
+- 聊天正文中的本地文件引用以链接显示。Markdown 短标签会保留，纯路径以文件名显示，悬停可查看完整路径。单击可打开文件，右键可打开文件或所在文件夹；文件已移动或删除时会提示。脚本和源码通过文本编辑器打开，可执行文件和快捷方式可在所在文件夹中定位。
 - 在会话详情中点击“查找”或按 `Ctrl+F`，即可在当前会话中搜索并高亮。查找时自动加载剩余消息，按 `Enter` 或 `Shift+Enter` 跳到下一处或上一处。展开工具输出后可查找其中的文字。
 - 详情尝试预览聊天记录引用的本地图片及已嵌入的图片。右键点击预览图可选择“放大查看”，并在查看器中切换缩放比例。找不到本地文件时，仍可查看原始引用。
 - 长会话每次加载 60 条，支持继续加载或加载全部；导出 Markdown 会先取完全部条目。
@@ -109,6 +110,8 @@ CodexHistoryBrowser/
   server.py              标准库后端、只读数据访问、增量搜索索引
   desktop.py             WebView2 独立窗口、本机服务生命周期、原生导出
   exports.py             Markdown 和图片写入、系统打开操作
+  history_files.py       聊天文件引用解析与打开操作
+  history_links.py       文件与图片引用的签名校验
   CodexHistoryBrowser.spec  单文件 EXE 打包定义
   build-desktop.*        隔离构建环境及 Windows 打包入口
   requirements-*.txt     仅桌面/构建使用的固定版本依赖
@@ -137,8 +140,9 @@ CodexHistoryBrowser/
 | `GET /api/status` | 索引进度、最近同步时间、错误提示、数据根目录、缺失正文数、兼容性提示及选中数据库 |
 | `GET /api/projects` | 项目选项 |
 | `GET /api/search` | 分页查询 |
-| `GET /api/thread?id=...&after=-1&limit=60` | 按事件序号分批读取详情，返回 `has_more` / `next_cursor` 及可预览的图片引用 |
+| `GET /api/thread?id=...&after=-1&limit=60` | 按事件序号分批读取详情，返回 `has_more` / `next_cursor` 及文件、图片引用 |
 | `GET /api/image?key=...` | 读取详情中对应图片的数据 |
+| `POST /api/files` | 使用详情返回的 `key` 检查文件是否存在（`check`），或打开文件（`file`）及所在文件夹（`folder`），操作通过 `action` 指定 |
 | `POST /api/exports` | 保存 Markdown 与图片，返回文件路径和打开操作所需的导出 ID |
 | `POST /api/exports/open` | 按导出 ID 打开文件或所在文件夹 |
 

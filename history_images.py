@@ -3,12 +3,8 @@
 import base64
 import binascii
 from dataclasses import dataclass
-import hmac
-import json
-import os
 from pathlib import Path
 import re
-import secrets
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
@@ -17,16 +13,12 @@ IMAGE_ROUTE = '/api/image'
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_ENCODED_IMAGE = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 IMAGE_HEADER_BYTES = 36
-IMAGE_TOKEN_DIGEST = 'sha256'
-IMAGE_TOKEN_MAC_BYTES = 32
-MAX_IMAGE_TOKEN_LENGTH = 2048
 IMAGE_NOT_FOUND = '本地图片不存在或无法读取'
 IMAGE_PART_TYPES = frozenset(('localImage', 'local_image', 'image', 'input_image', 'output_image', 'image_url'))
 IMAGE_TOOL_TYPES = frozenset(('imageView', 'imageGeneration'))
 MESSAGE_TYPES = frozenset(('userMessage', 'agentMessage'))
 WINDOWS_DRIVE = re.compile(r'^[A-Za-z]:[\\/]')
 URI_SCHEME = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*:')
-TOKEN_PATTERN = re.compile(r'[A-Za-z0-9_-]+')
 IMAGE_DATA_URL = re.compile(r'data:image/[a-z0-9.+-]+;base64,', re.IGNORECASE)
 MARKDOWN_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)')
 MARKDOWN_IMAGE = re.compile(
@@ -229,65 +221,3 @@ def read_reference(reference, roots, header_only=False):
         except (binascii.Error, ValueError):
             pass
     raise FileNotFoundError(IMAGE_NOT_FOUND)
-
-
-class ImageLinks:
-    """Issue local image URLs tied to the exact stored record and attachment.
-
-    Author: Codex
-    date: 2026-12-01
-    """
-
-    def __init__(self, home):
-        """Set the local path base and create a signing key for this process.
-
-        Params: home -- Codex history directory.
-        Returns: None.
-        """
-        self.home = home
-        self.key = secrets.token_bytes(IMAGE_TOKEN_MAC_BYTES)
-
-    def roots(self, row):
-        """Collect the local bases associated with a stored history row.
-
-        Params: row -- thread metadata.
-        Returns: Ordered tuple of configured search paths.
-        """
-        roots = []
-        for value in (row.get('cwd'), os.path.dirname(row.get('rollout_path') or ''), str(self.home)):
-            if value and not value.startswith(('\\\\', '//')) and Path(value).is_absolute():
-                roots.append(Path(value))
-        return tuple(dict.fromkeys(roots))
-
-    def create(self, thread_id, item, position):
-        """Sign a reference without placing any file paths in the URL.
-
-        Params: thread_id -- stored chat ID; item -- history item;
-        position -- zero-based position in its image references.
-        Returns: Verifiable same-origin URL.
-        """
-        payload = json.dumps([thread_id, item['rollout_ordinal'], item['item_id'], position],
-                             separators=(',', ':')).encode()
-        mac = hmac.digest(self.key, payload, IMAGE_TOKEN_DIGEST)
-        token = base64.urlsafe_b64encode(payload + mac).decode().rstrip('=')
-        return f'{IMAGE_ROUTE}?key={token}'
-
-    def parse(self, url):
-        """Verify that an image URL was issued by this running history browser.
-
-        Params: url -- relative image URL created by this instance.
-        Returns: The signed thread ID, ordinal, item ID and image position.
-        """
-        if not isinstance(url, str) or len(url) > MAX_IMAGE_TOKEN_LENGTH or not url.startswith(f'{IMAGE_ROUTE}?key='):
-            raise FileNotFoundError(IMAGE_NOT_FOUND)
-        token = url.removeprefix(f'{IMAGE_ROUTE}?key=')
-        if not TOKEN_PATTERN.fullmatch(token):
-            raise FileNotFoundError(IMAGE_NOT_FOUND)
-        try:
-            value = base64.b64decode(token + '=' * (-len(token) % 4), altchars=b'-_', validate=True)
-        except binascii.Error as error:
-            raise FileNotFoundError(IMAGE_NOT_FOUND) from error
-        payload, mac = value[:-IMAGE_TOKEN_MAC_BYTES], value[-IMAGE_TOKEN_MAC_BYTES:]
-        if not hmac.compare_digest(mac, hmac.digest(self.key, payload, IMAGE_TOKEN_DIGEST)):
-            raise FileNotFoundError(IMAGE_NOT_FOUND)
-        return json.loads(payload)

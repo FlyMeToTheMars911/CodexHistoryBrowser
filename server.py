@@ -17,14 +17,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
-from exports import ExportManager
-from history_images import (IMAGE_NOT_FOUND, IMAGE_ROUTE, ImageLinks, image_references,
-                            is_local_image_source, read_reference)
+from exports import ExportManager, open_local_path
+from history_files import file_references, open_history_path, resolve_reference
+from history_images import IMAGE_NOT_FOUND, IMAGE_ROUTE, image_references, is_local_image_source, read_reference
+from history_links import HistoryLinks
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger('history-browser')
 PAGE_SIZES = (10, 20, 50, 100)
 MESSAGE_TYPES = ('userMessage', 'agentMessage')
+FILE_ACTION_ROUTE = '/api/files'
+FILE_NOT_FOUND = '本地文件已移动、删除或无法访问'
+FILE_CHECK, FILE_OPEN, FILE_FOLDER = 'check', 'file', 'folder'
+FILE_ACTIONS = (FILE_CHECK, FILE_OPEN, FILE_FOLDER)
+IMAGE_LINK_PREFIX = f'{IMAGE_ROUTE}?key='
 MAX_DETAIL_PAGE = 100
 INDEX_INTERVAL_SECONDS = 30
 MAX_QUERY_CHARS = 300
@@ -147,7 +153,8 @@ def item_text(item):
 class HistoryStore:
     def __init__(self, codex_home, work_dir):
         self.home = Path(codex_home).expanduser().resolve()
-        self.image_links = ImageLinks(self.home)
+        self.image_links = HistoryLinks(self.home, IMAGE_NOT_FOUND)
+        self.file_links = HistoryLinks(self.home, FILE_NOT_FOUND)
         self.state_path = discover_db(self.home, 'state', 'state_5.sqlite')
         self.history_path = discover_db(self.home, 'thread_history', 'thread_history_1.sqlite')
         if not self.state_path.is_file():
@@ -279,7 +286,8 @@ class HistoryStore:
                 if reference.markup is None or is_local_image_source(reference.source):
                     missing += 1
                 continue
-            image = dict(url=self.image_links.create(row['id'], item, position), alt=reference.alt)
+            key = self.image_links.create(row['id'], item, position)
+            image = dict(url=IMAGE_LINK_PREFIX + key, alt=reference.alt)
             if reference.markup is not None:
                 image.update(source=reference.source, markup=reference.markup, start_utf16=reference.start_utf16)
             images.append(image)
@@ -288,29 +296,87 @@ class HistoryStore:
         if missing:
             item['images_missing'] = missing
 
-    def read_image(self, url):
-        """Read an image referenced by a previously returned history record.
+    @staticmethod
+    def message_file_references(item):
+        """Find file links in message prose.
 
-        Params: url -- signed local image URL returned by the detail endpoint.
-        Returns: Image bytes and verified MIME type.
+        Params: item -- history record.
+        Returns: File references in their message order.
         """
-        thread_id, ordinal, item_id, position = self.image_links.parse(url)
+        if item['item_type'] in MESSAGE_TYPES and isinstance(item['data'], dict):
+            yield from file_references(item_text(item['data']))
+
+    def describe_files(self, row, item):
+        """Add short link labels and signed keys to the message response.
+
+        Params: row -- thread metadata; item -- history record.
+        Returns: None. Adds file fields to items with recognized references.
+        """
+        files = [dict(key=self.file_links.create(row['id'], item, position), label=reference.label,
+                      source=reference.source, markup=reference.markup, start_utf16=reference.start_utf16)
+                 for position, reference in enumerate(self.message_file_references(item))]
+        if files:
+            item['files'] = files
+
+    def history_reference(self, key, links, references):
+        """Find a signed reference in the stored record that contains it.
+
+        Params: key -- signed key; links -- reference signer; references -- record reference generator.
+        Returns: The reference and its local search bases.
+        """
+        thread_id, ordinal, item_id, position = links.parse(key)
         with read_db(self.state_path) as connection:
             record = connection.execute('SELECT * FROM threads WHERE id=?', (thread_id,)).fetchone()
         if record is None:
-            raise FileNotFoundError(IMAGE_NOT_FOUND)
+            raise FileNotFoundError(links.missing_message)
         row = dict(record)
         for item in self.iter_items(row, ordinal - 1):
             if item['rollout_ordinal'] != ordinal:
                 break
             if item['item_id'] != item_id:
                 continue
-            text = item_text(item['data']) if item['item_type'] in MESSAGE_TYPES and isinstance(item['data'], dict) else ''
-            for index, reference in enumerate(image_references(item, text)):
+            for index, reference in enumerate(references(item)):
                 if index == position:
-                    return read_reference(reference, self.image_links.roots(row))
+                    return reference, links.roots(row)
             break
-        raise FileNotFoundError(IMAGE_NOT_FOUND)
+        raise FileNotFoundError(links.missing_message)
+
+    def read_image(self, url):
+        """Read an image referenced by a previously returned history record.
+
+        Params: url -- signed local image URL returned by the detail endpoint.
+        Returns: Image bytes and verified MIME type.
+        """
+        if not isinstance(url, str) or not url.startswith(IMAGE_LINK_PREFIX):
+            raise FileNotFoundError(IMAGE_NOT_FOUND)
+
+        def references(item):
+            text = item_text(item['data']) if item['item_type'] in MESSAGE_TYPES and isinstance(item['data'], dict) else ''
+            return image_references(item, text)
+
+        reference, roots = self.history_reference(url.removeprefix(IMAGE_LINK_PREFIX), self.image_links, references)
+        return read_reference(reference, roots)
+
+    def file_action(self, key, action):
+        """Check or open the local file linked from a stored message.
+
+        Params: key -- signed key from the detail response; action -- check, file or folder.
+        Returns: Mapping indicating the file exists or an open request was made.
+        """
+        if action not in FILE_ACTIONS:
+            raise ValueError('文件操作参数不正确')
+        reference, roots = self.history_reference(key, self.file_links, self.message_file_references)
+        path = resolve_reference(reference.source, roots)
+        if path is None:
+            raise FileNotFoundError(FILE_NOT_FOUND)
+        if action == FILE_CHECK:
+            return {'available': True}
+        if action == FILE_OPEN:
+            open_history_path(path)
+        else:
+            open_local_path(path.parent)
+        LOG.info('History file opened action=%s path=%s', action, path)
+        return {'opened': True}
 
     def iter_items(self, row, after=-1, limit=None):
         if self.history_items_available:
@@ -561,36 +627,37 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get('Host', '').lower()
         origin = self.headers.get('Origin')
         if host.split(':')[0] not in ('127.0.0.1', 'localhost') or origin != f'http://{host}':
-            self.respond(403, {'error': '仅允许从本地历史查询页面操作导出文件'})
+            self.respond(403, {'error': '仅允许从本地历史查询页面操作文件'})
             return
         export_route, open_route = '/api/exports', '/api/exports/open'
-        if self.path not in (export_route, open_route):
+        if self.path not in (export_route, open_route, FILE_ACTION_ROUTE):
             self.respond(404, {'error': '页面不存在'})
             return
         try:
             if self.headers.get_content_type() != 'application/json':
-                raise ValueError('导出请求必须使用 JSON')
+                raise ValueError('文件请求必须使用 JSON')
             length = int(self.headers.get('Content-Length', 0))
             if length <= 0:
-                raise ValueError('导出请求缺少正文')
+                raise ValueError('文件请求缺少正文')
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
-                raise ValueError('导出请求格式不正确')
-            exports = self.server.exports
+                raise ValueError('文件请求格式不正确')
             if self.path == export_route:
-                response = exports.save_to_downloads(data.get('filename'), data.get('text'), data.get('images'))
+                response = self.server.exports.save_to_downloads(data.get('filename'), data.get('text'), data.get('images'))
+            elif self.path == open_route:
+                response = self.server.exports.open_export(data.get('export_id'), data.get('action'))
             else:
-                response = exports.open_export(data.get('export_id'), data.get('action'))
+                response = self.server.store.file_action(data.get('key'), data.get('action'))
             self.respond(200, response)
         except ValueError as error:
             self.respond(400, {'error': str(error)})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except FileNotFoundError as error:
-            LOG.warning('Export resource unavailable route=%s error=%s', self.path, error)
+            LOG.warning('Local file unavailable route=%s error=%s', self.path, error)
             self.respond(404, {'error': str(error)})
         except Exception:
-            LOG.exception('Export request failed route=%s', self.path)
+            LOG.exception('Local file request failed route=%s', self.path)
             self.respond(500, {'error': '本地文件操作失败，请查看程序运行日志'})
 
     def do_GET(self):
@@ -617,6 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                 items = items[:size]
                 for item in items:
                     store.describe_images(row, item)
+                    store.describe_files(row, item)
                 self.respond(200, dict(thread={k: row.get(k) for k in ('id', 'title', 'cwd', 'project_name', 'created_at', 'updated_at', 'archived', 'model', 'rollout_path')}, items=items, has_more=has_more, next_cursor=items[-1]['rollout_ordinal'] if items else after))
             elif route.path == IMAGE_ROUTE:
                 image, mime = store.read_image(self.path)

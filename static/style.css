@@ -76,7 +76,11 @@
   object-fit: contain;
   border-radius: 6px;
 }
-.image-context-menu {
+.history-file-link {
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+.record-context-menu {
   position: fixed;
   z-index: 1;
   padding: 5px;
@@ -85,18 +89,34 @@
   background: var(--surface);
   box-shadow: 0 4px 16px #192a2633;
 }
-.image-context-menu button {
+.record-context-menu button:not([hidden]) {
+  display: block;
+  width: 100%;
   padding: 8px 14px;
   border: 0;
   border-radius: 5px;
   background: none;
   color: var(--text);
+  text-align: left;
   white-space: nowrap;
 }
-.image-context-menu button:is(:hover, :focus-visible) {
+.record-context-menu button:is(:hover, :focus-visible) {
   outline: none;
   background: var(--green-soft);
   color: var(--green);
+}
+#file-action-status {
+  position: fixed;
+  z-index: 2;
+  bottom: 25px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: #30452c;
+  color: #fff;
+  font-size: 13px;
 }
 #image-viewer {
   width: 94vw;

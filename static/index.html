@@ -68,9 +68,12 @@
       </aside>
       <div id="conversation" class="conversation" tabindex="0"><div id="detail-state" class="state-box" role="status">正在读取完整内容…</div><div id="messages" class="hide-tools"></div><div id="detail-bottom" class="detail-bottom"><span id="loaded-count" class="muted"></span><button id="load-more" class="button secondary">加载更多</button><button id="load-all" class="button ghost">加载全部</button></div></div>
     </div>
-    <div id="image-context-menu" class="image-context-menu" role="menu" aria-label="图片操作" hidden>
+    <div id="record-context-menu" class="record-context-menu" role="menu" aria-label="图片操作" hidden>
       <button id="enlarge-image" type="button" role="menuitem">放大查看</button>
+      <button type="button" role="menuitem" data-file-action="folder" hidden>打开所在文件夹</button>
+      <button type="button" role="menuitem" data-file-action="file" hidden>打开文件</button>
     </div>
+    <div id="file-action-status" role="status" hidden></div>
   </dialog>
   <dialog id="image-viewer" aria-labelledby="image-viewer-title">
     <div class="image-viewer-shell">

@@ -62,31 +62,42 @@ function inlineImagePlacements(text, images) {
   return images.filter(image => image.markup && Number.isInteger(image.start_utf16) && text.startsWith(image.markup, image.start_utf16))
     .sort((left, right) => right.start_utf16 - left.start_utf16);
 }
-function inline(text, inlineImages, shown) {
+function fileLink(file) {
+  return `<a class="history-file-link" href="#" data-file-key="${escapeHTML(file.key)}" title="${escapeHTML(file.source)}" aria-haspopup="menu">${escapeHTML(file.label)}</a>`;
+}
+function inline(text, inlineReferences) {
   // Escape all input; never execute HTML from stored conversations.
   const tokens=[];
   const token = html => { tokens.push(html); return '\u0000'+(tokens.length-1)+'\u0000'; };
   let safe=escapeHTML(text).replace(/`([^`]+)`/g,(_,code)=>token('<code>'+code+'</code>'));
-  safe = safe.replace(/\u0001\d+\u0001/g, marker => {
-    const image = inlineImages.get(marker);
-    if (!image) return marker;
-    shown.add(image.url);
-    return token(imagePreview(image));
-  });
+  safe = safe.replace(/\u0001\d+\u0001/g, marker => inlineReferences.has(marker) ? token(inlineReferences.get(marker)()) : marker);
   safe=safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,(_,label,url)=>token('<a href="'+url+'" target="_blank" rel="noopener noreferrer">'+label+'</a>'));
   safe=safe.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/~~([^~]+)~~/g,'<del>$1</del>');
   return safe.replace(/\u0000(\d+)\u0000/g,(_,index)=>tokens[Number(index)] || '');
 }
-function markdown(text, images, shown) {
+function markdown(text, images=[], shown=new Set(), files=[]) {
   let source = String(text);
-  const inlineImages = new Map();
-  for (const image of inlineImagePlacements(source, images)) {
-    const marker = `\u0001${inlineImages.size}\u0001`;
-    const start = image.start_utf16;
-    inlineImages.set(marker, image);
-    source = source.slice(0, start) + marker + source.slice(start + image.markup.length);
+  const inlineReferences = new Map();
+  const placements = inlineImagePlacements(source, images).map(image => ({...image, render: () => {
+    shown.add(image.url);
+    return imagePreview(image);
+  }}));
+  for (const file of files) {
+    if (Number.isInteger(file.start_utf16) && source.startsWith(file.markup, file.start_utf16)) {
+      placements.push({...file, render: () => fileLink(file)});
+    }
   }
-  const renderInline = line => inline(line, inlineImages, shown);
+  let next = source.length;
+  for (const reference of placements.sort((left, right) => right.start_utf16 - left.start_utf16)) {
+    const start = reference.start_utf16;
+    const end = start + reference.markup.length;
+    if (end > next) continue;
+    const marker = `\u0001${inlineReferences.size}\u0001`;
+    inlineReferences.set(marker, reference.render);
+    source = source.slice(0, start) + marker + source.slice(end);
+    next = start;
+  }
+  const renderInline = line => inline(line, inlineReferences);
   const lines=source.replace(/\r/g,'').split('\n');
   let html='', index=0;
   while(index<lines.length) {
@@ -177,7 +188,7 @@ function renderItems(items) {
     if(kind==='userMessage'||kind==='agentMessage'){
       const user=kind==='userMessage';node.className='message '+(user?'user':'agent');
       const shown = new Set();
-      node.innerHTML=`<div class="message-head"><span class="message-author"><span class="avatar">${user?'你':'⌘'}</span>${user?'用户':'Codex'}${!user?'<span class="phase">'+(d.phase==='final'?'最终回复':d.phase==='commentary'?'过程说明':'')+'</span>':''}</span><span>${formatTime(item.created_at_ms/1000)} <button class="copy-button">复制</button></span></div><div class="prose">${markdown(text, images, shown)}</div>`;
+      node.innerHTML=`<div class="message-head"><span class="message-author"><span class="avatar">${user?'你':'⌘'}</span>${user?'用户':'Codex'}${!user?'<span class="phase">'+(d.phase==='final'?'最终回复':d.phase==='commentary'?'过程说明':'')+'</span>':''}</span><span>${formatTime(item.created_at_ms/1000)} <button class="copy-button">复制</button></span></div><div class="prose">${markdown(text, images, shown, item.files)}</div>`;
       node.querySelector('.copy-button').addEventListener('click',()=>navigator.clipboard.writeText(text).then(()=>notify('已复制')).catch(()=>notify('复制失败，请手动选择文本')));
       appendImages(node.querySelector('.prose'), images, shown);
       if (item.images_missing) attachmentNote(node, `有 ${item.images_missing} 张图片暂不可用，可在原始数据中查看引用。`);
@@ -207,32 +218,74 @@ function renderItems(items) {
   $('#messages').append(fragment);state.items.push(...items);
 }
 const messages = $('#messages');
-const imageContextMenu = $('#image-context-menu');
+const recordContextMenu = $('#record-context-menu');
 const enlargeImage = $('#enlarge-image');
+const fileMenuButtons = [...recordContextMenu.querySelectorAll('[data-file-action]')];
+const fileActionStatus = $('#file-action-status');
 const imageViewer = $('#image-viewer');
 const imageStage = $('#image-viewer-stage');
 const imagePicture = $('#image-viewer-picture');
 const imageStatus = $('#image-viewer-status');
 const imageZoom = $('#image-zoom');
 const FIT_IMAGE = 'fit';
-const IMAGE_MENU_INSET = 8;
-const IMAGE_KEYS = {contextMenu: 'ContextMenu', f10: 'F10', escape: 'Escape', tab: 'Tab'};
-let imageMenuSource = null;
+const MENU_INSET = 8;
+const MENU_KEYS = {contextMenu: 'ContextMenu', f10: 'F10', escape: 'Escape', tab: 'Tab', down: 'ArrowDown', up: 'ArrowUp'};
+const RECORD_MENU_TARGET = '.record-image-button, .history-file-link';
+let recordMenu = null;
+let fileStatusTimer;
 
-function closeImageMenu(restoreFocus=false) {
-  if (!imageMenuSource) return;
-  if (restoreFocus) imageMenuSource.focus({preventScroll: true});
-  imageContextMenu.hidden = true;
-  imageMenuSource = null;
+function showFileStatus(message='') {
+  clearTimeout(fileStatusTimer);
+  fileActionStatus.textContent = message;
+  fileActionStatus.hidden = !message;
+  if (message) fileStatusTimer = setTimeout(() => showFileStatus(), 4000);
 }
-function showImageMenu(source, x, y) {
-  imageMenuSource = source;
-  imageContextMenu.hidden = false;
-  const maxX = document.documentElement.clientWidth - imageContextMenu.offsetWidth - IMAGE_MENU_INSET;
-  const maxY = document.documentElement.clientHeight - imageContextMenu.offsetHeight - IMAGE_MENU_INSET;
-  imageContextMenu.style.left = `${Math.max(IMAGE_MENU_INSET, Math.min(x, maxX))}px`;
-  imageContextMenu.style.top = `${Math.max(IMAGE_MENU_INSET, Math.min(y, maxY))}px`;
-  enlargeImage.focus({preventScroll: true});
+function closeRecordMenu(restoreFocus=false) {
+  if (!recordMenu) return;
+  if (restoreFocus) recordMenu.source.focus({preventScroll: true});
+  recordContextMenu.hidden = true;
+  recordMenu = null;
+}
+function fileAction(source, action) {
+  return post('/api/files', {key: source.dataset.fileKey, action});
+}
+async function openFile(source, action) {
+  const version = state.detailVersion;
+  closeRecordMenu(true);
+  showFileStatus();
+  try {
+    await fileAction(source, action);
+  } catch (error) {
+    if (dialog.open && version === state.detailVersion) showFileStatus(error.message);
+  }
+}
+async function showRecordMenu(source, x, y) {
+  closeRecordMenu();
+  showFileStatus();
+  const request = {source};
+  recordMenu = request;
+  const file = Boolean(source.dataset.fileKey);
+  if (file) {
+    try {
+      await fileAction(source, 'check');
+    } catch (error) {
+      if (recordMenu === request) {
+        closeRecordMenu();
+        showFileStatus(error.message);
+      }
+      return;
+    }
+    if (recordMenu !== request || !source.isConnected || !dialog.open) return;
+  }
+  recordContextMenu.setAttribute('aria-label', file ? '文件操作' : '图片操作');
+  enlargeImage.hidden = file;
+  for (const button of fileMenuButtons) button.hidden = !file;
+  recordContextMenu.hidden = false;
+  const maxX = document.documentElement.clientWidth - recordContextMenu.offsetWidth - MENU_INSET;
+  const maxY = document.documentElement.clientHeight - recordContextMenu.offsetHeight - MENU_INSET;
+  recordContextMenu.style.left = `${Math.max(MENU_INSET, Math.min(x, maxX))}px`;
+  recordContextMenu.style.top = `${Math.max(MENU_INSET, Math.min(y, maxY))}px`;
+  (file ? fileMenuButtons[0] : enlargeImage).focus({preventScroll: true});
 }
 function updateImageZoom() {
   const fit = imageZoom.value === FIT_IMAGE;
@@ -241,7 +294,7 @@ function updateImageZoom() {
 }
 function openImageViewer(source) {
   const image = source.querySelector('img');
-  closeImageMenu();
+  closeRecordMenu();
   source.focus({preventScroll: true});
   imageZoom.value = FIT_IMAGE;
   imagePicture.hidden = true;
@@ -255,45 +308,65 @@ function openImageViewer(source) {
 messages.addEventListener('error', event => {
   const source = event.target.closest('.record-image-button');
   if (!source) return;
-  if (imageMenuSource === source) closeImageMenu();
+  if (recordMenu?.source === source) closeRecordMenu();
   source.hidden = true;
   source.nextElementSibling.hidden = false;
 }, true);
 messages.addEventListener('click', event => {
-  const source = event.target.closest('.record-image-button');
-  if (source) openImageViewer(source);
+  const source = event.target.closest(RECORD_MENU_TARGET);
+  if (!source) return;
+  if (source.dataset.fileKey) {
+    event.preventDefault();
+    openFile(source, 'file');
+  } else {
+    openImageViewer(source);
+  }
+});
+messages.addEventListener('auxclick', event => {
+  if (event.target.closest('.history-file-link')) event.preventDefault();
 });
 messages.addEventListener('contextmenu', event => {
-  const source = event.target.closest('.record-image-button');
+  const source = event.target.closest(RECORD_MENU_TARGET);
   if (!source) return;
   event.preventDefault();
-  showImageMenu(source, event.clientX, event.clientY);
+  showRecordMenu(source, event.clientX, event.clientY);
 });
 messages.addEventListener('keydown', event => {
-  const source = event.target.closest('.record-image-button');
-  if (!source || (event.key !== IMAGE_KEYS.contextMenu && !(event.shiftKey && event.key === IMAGE_KEYS.f10))) return;
+  const source = event.target.closest(RECORD_MENU_TARGET);
+  if (!source || (event.key !== MENU_KEYS.contextMenu && !(event.shiftKey && event.key === MENU_KEYS.f10))) return;
   event.preventDefault();
   const rect = source.getBoundingClientRect();
-  showImageMenu(source, rect.left, rect.bottom);
+  showRecordMenu(source, rect.left, rect.bottom);
 });
-imageContextMenu.addEventListener('keydown', event => {
-  if (event.key === IMAGE_KEYS.escape) {
+recordContextMenu.addEventListener('keydown', event => {
+  if (event.key === MENU_KEYS.escape) {
     event.preventDefault();
-    closeImageMenu(true);
-  } else if (event.key === IMAGE_KEYS.tab) {
-    closeImageMenu(true);
+    closeRecordMenu(true);
+  } else if (event.key === MENU_KEYS.tab) {
+    closeRecordMenu(true);
+  } else if (event.key === MENU_KEYS.down || event.key === MENU_KEYS.up) {
+    event.preventDefault();
+    const buttons = [...recordContextMenu.querySelectorAll('button:not([hidden])')];
+    const step = event.key === MENU_KEYS.down ? 1 : -1;
+    buttons[(buttons.indexOf(event.target) + step + buttons.length) % buttons.length].focus({preventScroll: true});
   }
 });
 enlargeImage.addEventListener('click', () => {
-  if (imageMenuSource) openImageViewer(imageMenuSource);
+  if (recordMenu) openImageViewer(recordMenu.source);
 });
+for (const button of fileMenuButtons) {
+  button.addEventListener('click', () => {
+    if (recordMenu) openFile(recordMenu.source, button.dataset.fileAction);
+  });
+}
 document.addEventListener('pointerdown', event => {
-  if (!imageContextMenu.hidden && !imageContextMenu.contains(event.target)) closeImageMenu(true);
+  if (recordMenu && !recordContextMenu.contains(event.target)) closeRecordMenu(!recordContextMenu.hidden);
 });
-dialog.addEventListener('wheel', () => closeImageMenu(true), {passive: true});
-window.addEventListener('resize', () => closeImageMenu(true));
+dialog.addEventListener('wheel', () => closeRecordMenu(true), {passive: true});
+window.addEventListener('resize', () => closeRecordMenu(true));
 dialog.addEventListener('close', () => {
-  closeImageMenu();
+  closeRecordMenu();
+  showFileStatus();
   if (imageViewer.open) imageViewer.close();
 });
 $('#close-image-viewer').addEventListener('click', () => imageViewer.close());
@@ -458,7 +531,7 @@ function closeDetailFind() {
 }
 
 function openDetailFind() {
-  closeImageMenu();
+  closeRecordMenu();
   detailFind.hidden = false;
   detailFindToggle.setAttribute('aria-expanded', 'true');
   detailFindQuery.focus();
@@ -545,6 +618,8 @@ async function fetchDetail(all) {
 }
 async function openDetail(id) {
   state.detailVersion++;state.detail={id};state.items=[];state.cursor=-1;state.more=true;state.detailBusy=false;
+  closeRecordMenu();
+  showFileStatus();
   closeDetailFind();
   detailFindQuery.value = '';
   showExportResult();
