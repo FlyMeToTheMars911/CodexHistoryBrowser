@@ -12,6 +12,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from exports import ExportManager, export_filename
 from server import Handler, HistoryStore, LOG
 
 
@@ -25,7 +26,6 @@ LOG_BACKUPS = 3
 THREAD_JOIN_SECONDS = 3
 WINDOWS_PLATFORM = 'win32'
 WEBVIEW_RENDERER = 'edgechromium'
-MARKDOWN_SUFFIX = '.md'
 
 
 def default_work_dir():
@@ -83,6 +83,7 @@ class DesktopRuntime:
         self.store = HistoryStore(codex_home, work_dir)
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.store = self.store
+        self.server.exports = ExportManager(self.store.read_image)
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        name='desktop-http', daemon=True)
         self.started = False
@@ -134,45 +135,65 @@ class DesktopRuntime:
 
 
 class DesktopApi:
-    """Expose the native save dialog required by Markdown export.
+    """Expose the native save dialog and open actions for Markdown exports.
 
     Author: Codex
     date: 2026-10-29
     """
 
-    def __init__(self, webview_module, origin):
+    def __init__(self, webview_module, origin, exports):
         """Bind native export to the trusted local application origin.
 
-        Params: webview_module -- desktop engine; origin -- local server URL.
+        Params: webview_module -- desktop engine; origin -- local server URL; exports -- file exporter.
         Returns: None.
         """
         self._webview = webview_module
         self._window = None
+        self._exports = exports
         location = urlsplit(origin)
         self._origin = (location.scheme, location.netloc)
 
-    def export_markdown(self, filename, text):
-        """Save Markdown through the user's native file dialog.
+    def _check_origin(self):
+        """Restrict native file actions to the application's local page.
 
-        Params: filename -- suggested name; text -- complete UTF-8 Markdown.
-        Returns: Mapping containing saved and, on success, the chosen path.
+        Params: None.
+        Returns: None.
         """
         location = urlsplit(self._window.get_current_url() or '')
         if (location.scheme, location.netloc) != self._origin:
-            raise ValueError('仅允许从本地历史查询窗口导出')
-        if not isinstance(filename, str) or not isinstance(text, str):
-            raise ValueError('导出文件名和正文必须为文本')
-        name = Path(filename.replace('\\', '/')).name
-        name = Path(name).stem + MARKDOWN_SUFFIX
+            raise ValueError('仅允许从本地历史查询窗口操作导出文件')
+
+    def export_markdown(self, filename, text, images=None):
+        """Save Markdown and its images through the user's native file dialog.
+
+        Params: filename -- suggested name; text -- complete Markdown; images -- local image references.
+        Returns: Save status and, on success, the chosen path and open-action token.
+        """
+        self._check_origin()
         paths = self._window.create_file_dialog(
-            self._webview.FileDialog.SAVE, save_filename=name,
+            self._webview.FileDialog.SAVE, save_filename=export_filename(filename),
             file_types=('Markdown (*.md)',))
         if not paths:
             return {'saved': False}
         destination = Path(paths if isinstance(paths, str) else paths[0])
-        destination.write_text(text, encoding='utf-8')
-        LOG.info('Markdown export saved path=%s bytes=%s', destination, destination.stat().st_size)
-        return {'saved': True, 'path': str(destination)}
+        try:
+            return self._exports.save(destination, text, [] if images is None else images)
+        except Exception:
+            LOG.exception('Markdown desktop export failed path=%s', destination)
+            raise
+
+    def open_export(self, export_id, action):
+        """Open a completed export or its containing directory.
+
+        Params: export_id -- token returned when saved; action -- file or folder.
+        Returns: Mapping confirming the operating system open request.
+        """
+        self._check_origin()
+        try:
+            return self._exports.open_export(export_id, action)
+        except Exception:
+            LOG.exception('Markdown desktop open action failed')
+            raise
 
 
 def main(argv=None):
@@ -197,7 +218,7 @@ def main(argv=None):
         runtime.start()
         webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
         webview.settings['ALLOW_FILE_URLS'] = False
-        api = DesktopApi(webview, runtime.url)
+        api = DesktopApi(webview, runtime.url, runtime.server.exports)
         api._window = webview.create_window(
             APP_NAME, runtime.url, js_api=api, width=WINDOW_WIDTH, height=WINDOW_HEIGHT,
             min_size=WINDOW_MINIMUM, text_select=True, zoomable=True,

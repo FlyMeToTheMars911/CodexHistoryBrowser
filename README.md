@@ -6,7 +6,7 @@
 
 双击打包后的 `dist/CodexHistoryBrowser.exe`，直接在独立窗口查询本机历史，无需启动命令行或另开浏览器，也无需安装 Python。默认读取 `CODEX_HOME`，未设置时读取当前用户的 `.codex`。关闭窗口会停止本窗口启动的本机服务。
 
-桌面窗口复用系统 Microsoft Edge WebView2 Runtime，不捆绑 Chromium。需要 Windows 和可用的 WebView2 Runtime；缺少运行环境或数据库时会弹窗提示，并记录日志。Markdown 导出使用系统保存对话框。
+桌面窗口复用系统 Microsoft Edge WebView2 Runtime，不捆绑 Chromium。需要 Windows 和可用的 WebView2 Runtime；缺少运行环境或数据库时会弹窗提示，并记录日志。
 
 日志和派生索引保存在 `%LOCALAPPDATA%\CodexHistoryBrowser`，其中日志为 `desktop.log`，不写入 EXE 所在目录或临时解包目录。首次使用会在后台建立内容索引，期间可以先查询标题和项目。不同数据目录使用独立索引；关闭后再次启动会复用索引。
 
@@ -64,12 +64,15 @@ python server.py --port 8765 --no-browser
 - 项目优先读取 Codex 的真实项目关联，旧记录缺少关联时按工作目录归组。
 - 标题优先使用 Codex 的 `name`（显示名称），缺失时回退到 `title`；列表显示两行，详情保留完整标题。
 - 详情展示用户消息、助手回复、代码、表格和工具过程。工具输出可展开，每条记录可查看原始 JSON。
+- 详情尝试预览聊天记录引用的本地图片及已嵌入的图片。找不到本地文件时，仍可查看原始引用。
 - 长会话每次加载 60 条，支持继续加载或加载全部；导出 Markdown 会先取完全部条目。
 - “显示工具与过程”同时控制详情和 Markdown 导出；未勾选时只保留用户消息和正式回复，过滤工具调用、工具输出、思考和过程说明。未记录阶段的旧版助手回复仍会保留。
+- 桌面版通过系统保存对话框选择导出位置。Web 版保存到系统“下载”文件夹，同名导出会自动编号。导出结果会显示成功或失败，保存成功后可打开文件或所在文件夹。
+- 导出会把可预览的图片复制到 Markdown 文件旁的图片目录，并以相对路径引用。移动或分享时请保留 Markdown 文件与图片目录的相对位置。
 - 查询条件、页码及打开的会话保存在浏览器地址中，可刷新恢复或收藏。
 - 内容查询覆盖消息、代码、命令及工具输出，不限于最终回复。
 
-此项目使用精简 Markdown 渲染，保留文本与代码，支持常见标题、列表、链接、表格、引用。复杂 Markdown 扩展、公式、Mermaid 不专门渲染。图片/音频等非文本条目保留原始引用信息，不自动加载外部资源。只浏览本地 Codex 任务，不下载 ChatGPT 云端会话。
+此项目使用精简 Markdown 渲染，保留文本与代码，支持常见标题、列表、链接、表格、引用。复杂 Markdown 扩展、公式、Mermaid 不专门渲染。外部图片、音频和其他非文本条目保留原始引用信息。只浏览本地 Codex 任务。
 
 ## 数据来源与索引
 
@@ -104,6 +107,7 @@ python server.py --port 8765 --no-browser
 CodexHistoryBrowser/
   server.py              标准库后端、只读数据访问、增量搜索索引
   desktop.py             WebView2 独立窗口、本机服务生命周期、原生导出
+  exports.py             Markdown 和图片写入、系统打开操作
   CodexHistoryBrowser.spec  单文件 EXE 打包定义
   build-desktop.*        隔离构建环境及 Windows 打包入口
   requirements-*.txt     仅桌面/构建使用的固定版本依赖
@@ -117,6 +121,8 @@ CodexHistoryBrowser/
   tests/
     test_server.py       使用临时数据库的功能测试
     test_desktop.py      桌面服务生命周期和导出测试
+    test_exports.py      Markdown 图片路径、写入失败与打开操作测试
+    test_images.py       图片来源、路径解析和本地图片接口测试
   docs/                  桌面改造、报错排查及改动审阅记录
   work/                  运行日志、派生索引、检查产物（忽略提交）
 ```
@@ -125,12 +131,15 @@ CodexHistoryBrowser/
 
 ## 接口
 
-| GET 接口 | 用途 |
+| 接口 | 用途 |
 |---|---|
-| `/api/status` | 索引进度、最近同步时间、错误提示、数据根目录、缺失正文数、兼容性提示及选中数据库 |
-| `/api/projects` | 项目选项 |
-| `/api/search` | 分页查询 |
-| `/api/thread?id=...&after=-1&limit=60` | 按事件序号分批读取详情，返回 `has_more` / `next_cursor` |
+| `GET /api/status` | 索引进度、最近同步时间、错误提示、数据根目录、缺失正文数、兼容性提示及选中数据库 |
+| `GET /api/projects` | 项目选项 |
+| `GET /api/search` | 分页查询 |
+| `GET /api/thread?id=...&after=-1&limit=60` | 按事件序号分批读取详情，返回 `has_more` / `next_cursor` 及可预览的图片引用 |
+| `GET /api/image?key=...` | 读取详情中对应图片的数据 |
+| `POST /api/exports` | 保存 Markdown 与图片，返回文件路径和打开操作所需的导出 ID |
+| `POST /api/exports/open` | 按导出 ID 打开文件或所在文件夹 |
 
 `/api/search` 参数：`project`（选项返回的 key）、`title`、`content`、`time_field`（`updated_at` / `created_at`）、`start` / `end`（YYYY-MM-DD）、`archived`（空 / 0 / 1）、`include_agents`（0 / 1）、`page`、`page_size`。
 
@@ -148,7 +157,7 @@ Markdown 导出筛选的改动及本机记录验证见 [2026-11-18 导出筛选�
 
 - 数据表：只在本项目派生索引中新增 `documents`、`search_fts` 及 FTS 内部表/同步触发器；原始 Codex 表无改动。
 - 配置参数：Web 使用 `--codex-home`、`--port`、`--no-browser`；桌面使用 `--codex-home`、`--work-dir`，服务端口自动分配；共同使用已有 `CODEX_HOME` 作为默认来源。
-- 接口定义：保留上述 4 个本地只读 GET 接口；状态新增 `unavailable`、`warnings`、`schema`，详情缺失正文返回 404；桌面增加原生保存接口 `export_markdown(filename, text)`。
+- 接口定义：详情缺失正文返回 404，详情条目提供图片引用；Web 导出使用上述 POST 接口，桌面使用 `export_markdown(filename, text, images)` 和 `open_export(export_id, action)`。
 - 数据字典：无源数据字典改动；前端对条目类型提供中文展示名。
 - 查询模板、DAO 层：无业务查询模板及 Java DAO；后端使用标准库参数化 SQLite 查询。
 - 脚本：保留 Web 启停脚本；桌面增加 `build-desktop.cmd`、`build-desktop.ps1` 及 PyInstaller spec，本项目没有历史版本脚本目录。

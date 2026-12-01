@@ -37,6 +37,15 @@
   <dialog id="detail-dialog" aria-labelledby="detail-title">
     <div class="detail-shell">
       <header class="detail-header"><div class="detail-title-row"><span class="eyebrow">CONVERSATION</span><button id="close-detail" class="icon-button" aria-label="关闭详情">✕</button></div><h2 id="detail-title">正在加载会话…</h2><div id="detail-meta" class="detail-meta"></div><div class="detail-toolbar"><label class="checkbox"><input type="checkbox" id="show-tools" checked> 显示工具与过程</label><button id="export" class="button secondary small">导出 Markdown</button></div></header>
+      <aside id="export-result" class="export-result" aria-label="导出结果" hidden>
+        <div id="export-status" class="export-status" role="status"></div>
+        <div id="export-path" class="export-path" hidden></div>
+        <div id="export-actions" class="export-actions" hidden>
+          <button type="button" class="button secondary small" data-export-action="folder">打开所在文件夹</button>
+          <button type="button" class="button secondary small" data-export-action="file">打开文件</button>
+        </div>
+        <div id="export-action-feedback" class="export-action-feedback" role="status" hidden></div>
+      </aside>
       <div id="conversation" class="conversation" tabindex="0"><div id="detail-state" class="state-box" role="status">正在读取完整内容…</div><div id="messages"></div><div id="detail-bottom" class="detail-bottom"><span id="loaded-count" class="muted"></span><button id="load-more" class="button secondary">加载更多</button><button id="load-all" class="button ghost">加载全部</button></div></div>
     </div>
   </dialog>

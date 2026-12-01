@@ -2,16 +2,21 @@
 const $ = selector => document.querySelector(selector);
 const form = $('#filters');
 const dialog = $('#detail-dialog');
+const exportButton = $('#export');
+const exportActions = $('#export-actions');
 const HTTP_NOT_FOUND = 404;
 const MESSAGE_TYPES = {user: 'userMessage', agent: 'agentMessage'};
 const PROCESS_PHASES = new Set(['commentary', 'analysis']);
-const state = {page: 1, pageSize: 20, query: null, listRequest: 0, detailVersion: 0, detail: null, items: [], cursor: -1, more: false, detailBusy: false, indexWasRunning: false};
+const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text', 'Text']);
+const IMAGE_PART_TYPES = new Set(['image', 'localImage', 'local_image', 'input_image', 'output_image', 'image_url']);
+const MARKDOWN_IMAGE_START = /^!\[(?:\\.|[^\\\]])*\]\(\s*<?/;
+const state = {page: 1, pageSize: 20, query: null, listRequest: 0, detailVersion: 0, detail: null, items: [], cursor: -1, more: false, detailBusy: false, exporting: false, exportResult: null, indexWasRunning: false};
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const formatTime = seconds => seconds ? new Date(seconds * 1000).toLocaleString('zh-CN', {year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '—';
 const toolNames = {commandExecution:'命令执行',fileChange:'文件修改',reasoning:'思考记录',webSearch:'网页检索',contextCompaction:'上下文整理',subAgentActivity:'子代理活动',mcpToolCall:'工具调用',dynamicToolCall:'动态工具',imageView:'查看图片',imageGeneration:'生成图片',plan:'执行计划',collabAgentToolCall:'协作调用'};
 
-async function api(path, params={}) {
-  const response = await fetch(path + '?' + new URLSearchParams(params));
+async function requestJSON(path, options) {
+  const response = await fetch(path, options);
   const result = await response.json();
   if (!response.ok) {
     const error=new Error(result.error || '请求失败');
@@ -19,6 +24,16 @@ async function api(path, params={}) {
     throw error;
   }
   return result;
+}
+function api(path, params={}) {
+  return requestJSON(path + '?' + new URLSearchParams(params));
+}
+function post(path, payload) {
+  return requestJSON(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
 }
 function notify(message) { $('#toast').textContent=message; $('#toast').hidden=false; clearTimeout(notify.timer); notify.timer=setTimeout(()=>$('#toast').hidden=true,3000); }
 function highlight(text, query) {
@@ -28,17 +43,50 @@ function highlight(text, query) {
   for (const match of String(text).matchAll(expression)) { html+=escapeHTML(text.slice(cursor,match.index))+'<mark>'+escapeHTML(match[0])+'</mark>'; cursor=match.index+match[0].length; }
   return html+escapeHTML(String(text).slice(cursor));
 }
-function inline(text) {
+function imagesOf(item) {
+  return (item.images || []).filter(image => typeof image?.url === 'string' && image.url.startsWith('/api/image?'));
+}
+function imagePreview(image) {
+  const alt = escapeHTML(image.alt || '会话图片');
+  return `<span class="record-image"><img src="${escapeHTML(image.url)}" alt="${alt}" loading="lazy" decoding="async"><span class="attachment-note" hidden>图片暂不可用 · ${alt}</span></span>`;
+}
+function appendImages(node, images, shown=new Set()) {
+  for (const image of images) {
+    if (shown.has(image.url)) continue;
+    node.insertAdjacentHTML('beforeend', imagePreview(image));
+    shown.add(image.url);
+  }
+}
+function inlineImagePlacements(text, images) {
+  return images.filter(image => image.markup && Number.isInteger(image.start_utf16) && text.startsWith(image.markup, image.start_utf16))
+    .sort((left, right) => right.start_utf16 - left.start_utf16);
+}
+function inline(text, inlineImages, shown) {
   // Escape all input; never execute HTML from stored conversations.
   const tokens=[];
   const token = html => { tokens.push(html); return '\u0000'+(tokens.length-1)+'\u0000'; };
   let safe=escapeHTML(text).replace(/`([^`]+)`/g,(_,code)=>token('<code>'+code+'</code>'));
+  safe = safe.replace(/\u0001\d+\u0001/g, marker => {
+    const image = inlineImages.get(marker);
+    if (!image) return marker;
+    shown.add(image.url);
+    return token(imagePreview(image));
+  });
   safe=safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,(_,label,url)=>token('<a href="'+url+'" target="_blank" rel="noopener noreferrer">'+label+'</a>'));
   safe=safe.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/~~([^~]+)~~/g,'<del>$1</del>');
   return safe.replace(/\u0000(\d+)\u0000/g,(_,index)=>tokens[Number(index)] || '');
 }
-function markdown(text) {
-  const lines=String(text).replace(/\r/g,'').split('\n');
+function markdown(text, images, shown) {
+  let source = String(text);
+  const inlineImages = new Map();
+  for (const image of inlineImagePlacements(source, images)) {
+    const marker = `\u0001${inlineImages.size}\u0001`;
+    const start = image.start_utf16;
+    inlineImages.set(marker, image);
+    source = source.slice(0, start) + marker + source.slice(start + image.markup.length);
+  }
+  const renderInline = line => inline(line, inlineImages, shown);
+  const lines=source.replace(/\r/g,'').split('\n');
   let html='', index=0;
   while(index<lines.length) {
     const line=lines[index];
@@ -52,20 +100,20 @@ function markdown(text) {
     }
     if(!line.trim()){index++;continue;}
     const heading=line.match(/^(#{1,6})\s+(.+)$/);
-    if(heading){const level=Math.min(heading[1].length+1,4);html+='<h'+level+'>'+inline(heading[2])+'</h'+level+'>';index++;continue;}
+    if(heading){const level=Math.min(heading[1].length+1,4);html+='<h'+level+'>'+renderInline(heading[2])+'</h'+level+'>';index++;continue;}
     if(/^\s*[-*_]{3,}\s*$/.test(line)){html+='<hr>';index++;continue;}
     if(line.includes('|')&&index+1<lines.length&&/^\s*\|?\s*:?-{3,}.*\|/.test(lines[index+1])) {
       const cells = row => row.trim().replace(/^\||\|$/g,'').split('|').map(cell=>cell.trim());
-      html+='<table><thead><tr>'+cells(line).map(c=>'<th>'+inline(c)+'</th>').join('')+'</tr></thead><tbody>';index+=2;
-      while(index<lines.length&&lines[index].includes('|')&&lines[index].trim())html+='<tr>'+cells(lines[index++]).map(c=>'<td>'+inline(c)+'</td>').join('')+'</tr>';
+      html+='<table><thead><tr>'+cells(line).map(c=>'<th>'+renderInline(c)+'</th>').join('')+'</tr></thead><tbody>';index+=2;
+      while(index<lines.length&&lines[index].includes('|')&&lines[index].trim())html+='<tr>'+cells(lines[index++]).map(c=>'<td>'+renderInline(c)+'</td>').join('')+'</tr>';
       html+='</tbody></table>';continue;
     }
     const list=line.match(/^\s*([-+*]|\d+[.)])\s+(.+)$/);
-    if(list){const tag=/\d/.test(list[1])?'ol':'ul';html+='<'+tag+'>';while(index<lines.length){const item=lines[index].match(/^\s*([-+*]|\d+[.)])\s+(.+)$/);if(!item||(/\d/.test(item[1])?'ol':'ul')!==tag)break;html+='<li>'+inline(item[2])+'</li>';index++;}html+='</'+tag+'>';continue;}
-    if(/^>\s?/.test(line)){html+='<blockquote>'+inline(line.replace(/^>\s?/,''))+'</blockquote>';index++;continue;}
+    if(list){const tag=/\d/.test(list[1])?'ol':'ul';html+='<'+tag+'>';while(index<lines.length){const item=lines[index].match(/^\s*([-+*]|\d+[.)])\s+(.+)$/);if(!item||(/\d/.test(item[1])?'ol':'ul')!==tag)break;html+='<li>'+renderInline(item[2])+'</li>';index++;}html+='</'+tag+'>';continue;}
+    if(/^>\s?/.test(line)){html+='<blockquote>'+renderInline(line.replace(/^>\s?/,''))+'</blockquote>';index++;continue;}
     const paragraph=[line];index++;
     while(index<lines.length&&lines[index].trim()&&!/^\s*(#{1,6}\s|`{3,}|~{3,}|[-+*]\s|\d+[.)]\s|>)/.test(lines[index])) paragraph.push(lines[index++]);
-    html+='<p>'+paragraph.map(inline).join('<br>')+'</p>';
+    html+='<p>'+paragraph.map(renderInline).join('<br>')+'</p>';
   }
   return html;
 }
@@ -112,23 +160,44 @@ function textOf(item) { const d=item.data; if(item.item_type==='userMessage')ret
 function isProcessItem(item) {
   return item.item_type!==MESSAGE_TYPES.user && (item.item_type!==MESSAGE_TYPES.agent || PROCESS_PHASES.has(item.data.phase || item.data.channel));
 }
+function attachmentNote(node, text) {
+  const note = document.createElement('div');
+  note.className = 'attachment-note';
+  note.textContent = text;
+  node.append(note);
+}
 function renderItems(items) {
   let previous=state.items.length?state.items[state.items.length-1].turn_id:null;
   const fragment=document.createDocumentFragment();
   for(const item of items) {
     if(previous!==item.turn_id){const divider=document.createElement('div');divider.className='turn-divider';divider.textContent='会话轮次 · '+formatTime(item.created_at_ms/1000);fragment.append(divider);previous=item.turn_id;}
-    const text=textOf(item), d=item.data, kind=item.item_type;
+    const text=textOf(item), d=item.data, kind=item.item_type, images=imagesOf(item);
     const node=document.createElement(kind==='userMessage'||kind==='agentMessage'?'article':'details');
     if(kind==='userMessage'||kind==='agentMessage'){
       const user=kind==='userMessage';node.className='message '+(user?'user':'agent');
-      node.innerHTML=`<div class="message-head"><span class="message-author"><span class="avatar">${user?'你':'⌘'}</span>${user?'用户':'Codex'}${!user?'<span class="phase">'+(d.phase==='final'?'最终回复':d.phase==='commentary'?'过程说明':'')+'</span>':''}</span><span>${formatTime(item.created_at_ms/1000)} <button class="copy-button">复制</button></span></div><div class="prose">${markdown(text)}</div>`;
+      const shown = new Set();
+      node.innerHTML=`<div class="message-head"><span class="message-author"><span class="avatar">${user?'你':'⌘'}</span>${user?'用户':'Codex'}${!user?'<span class="phase">'+(d.phase==='final'?'最终回复':d.phase==='commentary'?'过程说明':'')+'</span>':''}</span><span>${formatTime(item.created_at_ms/1000)} <button class="copy-button">复制</button></span></div><div class="prose">${markdown(text, images, shown)}</div>`;
       node.querySelector('.copy-button').addEventListener('click',()=>navigator.clipboard.writeText(text).then(()=>notify('已复制')).catch(()=>notify('复制失败，请手动选择文本')));
-      if(Array.isArray(d.content)&&d.content.some(part=>!['text','input_text','output_text','Text'].includes(part.type))){const note=document.createElement('div');note.className='attachment-note';note.textContent='此消息含非文本内容，其引用信息可在原始数据中查看。';node.append(note);}
+      appendImages(node.querySelector('.prose'), images, shown);
+      if (item.images_missing) attachmentNote(node, `有 ${item.images_missing} 张图片暂不可用，可在原始数据中查看引用。`);
+      if (Array.isArray(d.content) && d.content.some(part => part?.type && !TEXT_PART_TYPES.has(part.type) && !IMAGE_PART_TYPES.has(part.type))) {
+        attachmentNote(node, '此消息含其他非文本内容，可在原始数据中查看引用。');
+      }
     }else{
       node.className='tool';const command=Array.isArray(d.command)?d.command.join(' '):d.command;const summary=command||d.tool||d.name||'';
       node.innerHTML='<summary>'+escapeHTML(toolNames[kind]||kind)+(summary?' · '+escapeHTML(String(summary).slice(0,140)):'')+'</summary><div class="tool-body"></div>';
       // Defer large output DOM allocation until the tool record is expanded.
-      node.addEventListener('toggle',()=>{if(node.open&&!node.dataset.rendered){const pre=document.createElement('pre');pre.className='tool-output';pre.textContent=text;node.querySelector('.tool-body').append(pre);node.dataset.rendered='1';}}, {once:false});
+      node.addEventListener('toggle', () => {
+        if (!node.open || node.dataset.rendered) return;
+        const body = node.querySelector('.tool-body');
+        const pre = document.createElement('pre');
+        pre.className = 'tool-output';
+        pre.textContent = text;
+        body.append(pre);
+        appendImages(body, images);
+        if (item.images_missing) attachmentNote(body, `有 ${item.images_missing} 张图片暂不可用，可在原始数据中查看引用。`);
+        node.dataset.rendered = '1';
+      });
     }
     node.classList.toggle('process',isProcessItem(item));
     const raw=document.createElement('details');raw.className='raw-json';raw.innerHTML='<summary>原始数据</summary>';raw.addEventListener('toggle',()=>{if(raw.open&&!raw.dataset.rendered){const pre=document.createElement('pre');pre.textContent=JSON.stringify(d,null,2);raw.append(pre);raw.dataset.rendered='1';}});
@@ -136,9 +205,17 @@ function renderItems(items) {
   }
   $('#messages').append(fragment);state.items.push(...items);
 }
+$('#messages').addEventListener('error', event => {
+  if (!event.target.matches('.record-image img')) return;
+  event.target.hidden = true;
+  event.target.nextElementSibling.hidden = false;
+}, true);
+function updateExportButton() {
+  exportButton.disabled = state.detailBusy || state.exporting || !state.items.length;
+}
 async function loadDetail(all=false) {
   if(state.detailBusy)return;
-  state.detailBusy=true;const version=state.detailVersion;$('#load-more').disabled=true;$('#load-all').disabled=true;$('#export').disabled=true;
+  state.detailBusy=true;const version=state.detailVersion;$('#load-more').disabled=true;$('#load-all').disabled=true;updateExportButton();
   try {
     do {
       const data=await api('/api/thread',{id:state.detail.id,after:state.cursor,limit:60});if(version!==state.detailVersion)return;
@@ -165,40 +242,143 @@ async function loadDetail(all=false) {
       throw error;
     }
   }
-  finally{if(version===state.detailVersion){state.detailBusy=false;$('#load-more').disabled=false;$('#load-all').disabled=false;$('#export').disabled=!state.items.length;}}
+  finally{if(version===state.detailVersion){state.detailBusy=false;$('#load-more').disabled=false;$('#load-all').disabled=false;updateExportButton();}}
 }
 async function openDetail(id) {
   state.detailVersion++;state.detail={id};state.items=[];state.cursor=-1;state.more=true;state.detailBusy=false;
+  showExportResult();
   $('#messages').replaceChildren();$('#detail-title').textContent='正在加载会话…';$('#detail-meta').textContent='';$('#loaded-count').textContent='';$('#detail-state').className='state-box';$('#detail-state').textContent='正在读取完整内容…';$('#detail-state').hidden=false;$('#load-more').hidden=false;$('#load-all').hidden=false;
   if(!dialog.open)dialog.showModal();$('#conversation').scrollTop=0;
   history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(id));
   await loadDetail().catch(()=>{});
 }
 function closeDetail(){dialog.close();}
-dialog.addEventListener('close',()=>{state.detailVersion++;state.detailBusy=false;history.replaceState(null,'',location.pathname+location.search);});
+dialog.addEventListener('close',()=>{state.detailVersion++;state.detailBusy=false;showExportResult();history.replaceState(null,'',location.pathname+location.search);});
 $('#close-detail').addEventListener('click',closeDetail);
 dialog.addEventListener('click',event=>{if(event.target===dialog){const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)closeDetail();}});
 $('#show-tools').addEventListener('change',event=>$('#messages').classList.toggle('hide-tools',!event.target.checked));
 $('#load-more').addEventListener('click',()=>loadDetail().catch(()=>{}));$('#load-all').addEventListener('click',()=>loadDetail(true).catch(()=>{}));
-$('#export').addEventListener('click',async()=>{
-  const version=state.detailVersion;
-  try{
-    if(state.more)await loadDetail(true);
-    if(version!==state.detailVersion||state.more||!state.items.length)return;
-    const items=$('#show-tools').checked?state.items:state.items.filter(item=>!isProcessItem(item));
-    const text='# '+state.detail.title+'\n\n项目：'+state.detail.project_name+'\n\n会话 ID：'+state.detail.id+'\n\n'+items.map(item=>'## '+(item.item_type==='userMessage'?'用户':item.item_type==='agentMessage'?'Codex':toolNames[item.item_type]||item.item_type)+'\n\n'+textOf(item)).join('\n\n---\n\n');
-    const filename=(state.detail.title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,80)||'会话')+'.md';
-    const content='\ufeff'+text;
-    if(window.pywebview?.api?.export_markdown){
-      const result=await window.pywebview.api.export_markdown(filename,content);
-      if(result?.saved)notify('Markdown 已保存');
-      return;
+function imageMarker(markers, url) {
+  if (!markers.has(url)) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const id = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    markers.set(url, 'codex-history-image-' + id);
+  }
+  return markers.get(url);
+}
+function markdownWithImages(item, markers) {
+  const text = textOf(item);
+  const images = imagesOf(item);
+  const positions = [];
+  for (const image of inlineImagePlacements(text, images)) {
+    const {markup, source, start_utf16: start} = image;
+    const opening = markup.match(MARKDOWN_IMAGE_START)?.[0];
+    if (!opening || !source || !markup.startsWith(source, opening.length)) continue;
+    const offset = start + opening.length;
+    positions.push({start: offset, end: offset + source.length, url: image.url});
+  }
+  let body = text;
+  let boundary = text.length;
+  const linked = new Set();
+  for (const position of positions) {
+    if (position.end > boundary) continue;
+    body = body.slice(0, position.start) + imageMarker(markers, position.url) + body.slice(position.end);
+    linked.add(position.url);
+    boundary = position.start;
+  }
+  const attachments = [];
+  for (const image of images) {
+    if (linked.has(image.url)) continue;
+    const alt = String(image.alt || '会话图片').replace(/[\r\n]+/g, ' ').replace(/[\\[\]]/g, '\\$&');
+    attachments.push(`![${alt}](${imageMarker(markers, image.url)})`);
+    linked.add(image.url);
+  }
+  return [body, ...attachments].filter(Boolean).join('\n\n');
+}
+function buildMarkdownExport(includeTools) {
+  const items = includeTools ? state.items : state.items.filter(item => !isProcessItem(item));
+  const markers = new Map();
+  const sections = items.map(item => {
+    const kind = item.item_type;
+    const author = kind === MESSAGE_TYPES.user ? '用户' : kind === MESSAGE_TYPES.agent ? 'Codex' : toolNames[kind] || kind;
+    return `## ${author}\n\n${markdownWithImages(item, markers)}`;
+  });
+  const {id, title, project_name: project} = state.detail;
+  const filename = `${title || '会话'}.md`;
+  const text = `\ufeff# ${title}\n\n项目：${project}\n\n会话 ID：${id}\n\n${sections.join('\n\n---\n\n')}`;
+  const images = Array.from(markers, ([url, marker]) => ({url, marker}));
+  return {filename, text, images};
+}
+function showExportResult(kind='', message='', result=null) {
+  state.exportResult = result;
+  const panel = $('#export-result');
+  const path = $('#export-path');
+  panel.dataset.kind = kind;
+  panel.hidden = !kind;
+  $('#export-status').textContent = message;
+  path.textContent = result?.path || '';
+  path.hidden = !result?.path;
+  exportActions.hidden = !result?.export_id;
+  for (const button of exportActions.querySelectorAll('button')) button.disabled = false;
+  $('#export-action-feedback').hidden = true;
+}
+exportButton.addEventListener('click', async () => {
+  if (exportButton.disabled) return;
+  const version = state.detailVersion;
+  state.exporting = true;
+  updateExportButton();
+  showExportResult('pending', '正在导出 Markdown…');
+  try {
+    if (state.more) await loadDetail(true);
+    if (version !== state.detailVersion || !dialog.open) return;
+    if (state.more || !state.items.length) throw new Error('会话记录未完整加载');
+    const payload = buildMarkdownExport($('#show-tools').checked);
+    const bridge = window.pywebview?.api;
+    const result = bridge?.export_markdown
+      ? await bridge.export_markdown(payload.filename, payload.text, payload.images)
+      : await post('/api/exports', payload);
+    if (version !== state.detailVersion || !dialog.open) return;
+    if (result?.saved === false) {
+      showExportResult('cancelled', '已取消导出');
+    } else if (result?.saved && result.export_id) {
+      showExportResult('success', 'Markdown 导出成功', result);
+    } else {
+      throw new Error('未收到保存结果');
     }
-    const link=document.createElement('a');
-    link.href=URL.createObjectURL(new Blob([content],{type:'text/markdown;charset=utf-8'}));
-    link.download=filename;link.click();
-    setTimeout(()=>URL.revokeObjectURL(link.href),1000);
-  }catch(error){notify('导出失败：'+error.message);}
+  } catch (error) {
+    if (version === state.detailVersion && dialog.open) {
+      showExportResult('error', '导出失败：' + (error.message || String(error)));
+    }
+  } finally {
+    state.exporting = false;
+    updateExportButton();
+  }
+});
+exportActions.addEventListener('click', async event => {
+  const button = event.target.closest('[data-export-action]');
+  const result = state.exportResult;
+  if (!button || button.disabled || !result?.export_id) return;
+  const action = button.dataset.exportAction;
+  const buttons = exportActions.querySelectorAll('button');
+  const feedback = $('#export-action-feedback');
+  feedback.hidden = true;
+  for (const control of buttons) control.disabled = true;
+  try {
+    const bridge = window.pywebview?.api;
+    const opened = bridge?.open_export
+      ? await bridge.open_export(result.export_id, action)
+      : await post('/api/exports/open', {export_id: result.export_id, action});
+    if (!opened?.opened) throw new Error('未收到打开结果');
+  } catch (error) {
+    if (result === state.exportResult) {
+      feedback.textContent = button.textContent + '失败：' + (error.message || String(error));
+      feedback.hidden = false;
+    }
+  } finally {
+    if (result === state.exportResult) {
+      for (const control of buttons) control.disabled = false;
+    }
+  }
 });
 form.addEventListener('submit',event=>{event.preventDefault();search(true);});form.addEventListener('reset',()=>setTimeout(()=>search(true),0));
 $('#page-size').addEventListener('change',event=>{state.pageSize=Number(event.target.value);search(true);});

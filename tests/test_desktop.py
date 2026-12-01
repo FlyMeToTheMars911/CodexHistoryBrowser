@@ -9,6 +9,7 @@ from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from desktop import DesktopApi, DesktopRuntime, default_work_dir
+from exports import ExportManager
 
 
 class DesktopTest(unittest.TestCase):
@@ -58,15 +59,21 @@ class DesktopTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / '历史导出.md'
-            api = DesktopApi(Webview, 'http://127.0.0.1:43210')
+            api = DesktopApi(Webview, 'http://127.0.0.1:43210', ExportManager(None))
             api._window = Window((str(target),))
-            self.assertTrue(api.export_markdown('history.md', '\ufeff# 完整会话')['saved'])
+            saved = api.export_markdown('history.md', '\ufeff# 完整会话')
+            self.assertTrue(saved['saved'])
             self.assertEqual(target.read_text(encoding='utf-8'), '\ufeff# 完整会话')
+            with patch('exports.open_local_path') as open_path:
+                self.assertEqual(api.open_export(saved['export_id'], 'file'), {'opened': True})
+                open_path.assert_called_once_with(target)
             api._window = Window(None)
             self.assertEqual(api.export_markdown('history.md', 'body'), {'saved': False})
             api._window.get_current_url = lambda: 'https://example.com/'
             with self.assertRaises(ValueError):
                 api.export_markdown('history.md', 'body')
+            with self.assertRaises(ValueError):
+                api.open_export(saved['export_id'], 'folder')
 
 
 if __name__ == '__main__':

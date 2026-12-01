@@ -17,6 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
+from exports import ExportManager
+from history_images import (IMAGE_NOT_FOUND, IMAGE_ROUTE, ImageLinks, image_references,
+                            is_local_image_source, read_reference)
+
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger('history-browser')
 PAGE_SIZES = (10, 20, 50, 100)
@@ -143,6 +147,7 @@ def item_text(item):
 class HistoryStore:
     def __init__(self, codex_home, work_dir):
         self.home = Path(codex_home).expanduser().resolve()
+        self.image_links = ImageLinks(self.home)
         self.state_path = discover_db(self.home, 'state', 'state_5.sqlite')
         self.history_path = discover_db(self.home, 'thread_history', 'thread_history_1.sqlite')
         if not self.state_path.is_file():
@@ -254,6 +259,58 @@ class HistoryStore:
             if row['id'] == thread_id:
                 return row
         raise KeyError('会话不存在或已被移除')
+
+    def describe_images(self, row, item):
+        """Add the display URLs and count the missing structured attachments.
+
+        Params: row -- thread metadata; item -- history record.
+        Returns: None. Adds image fields to items that contain attachments.
+        """
+        text = item_text(item['data']) if item['item_type'] in MESSAGE_TYPES and isinstance(item['data'], dict) else ''
+        roots = None
+        images = []
+        missing = 0
+        for position, reference in enumerate(image_references(item, text)):
+            if roots is None:
+                roots = self.image_links.roots(row)
+            try:
+                read_reference(reference, roots, header_only=True)
+            except FileNotFoundError:
+                if reference.markup is None or is_local_image_source(reference.source):
+                    missing += 1
+                continue
+            image = dict(url=self.image_links.create(row['id'], item, position), alt=reference.alt)
+            if reference.markup is not None:
+                image.update(source=reference.source, markup=reference.markup, start_utf16=reference.start_utf16)
+            images.append(image)
+        if images:
+            item['images'] = images
+        if missing:
+            item['images_missing'] = missing
+
+    def read_image(self, url):
+        """Read an image referenced by a previously returned history record.
+
+        Params: url -- signed local image URL returned by the detail endpoint.
+        Returns: Image bytes and verified MIME type.
+        """
+        thread_id, ordinal, item_id, position = self.image_links.parse(url)
+        with read_db(self.state_path) as connection:
+            record = connection.execute('SELECT * FROM threads WHERE id=?', (thread_id,)).fetchone()
+        if record is None:
+            raise FileNotFoundError(IMAGE_NOT_FOUND)
+        row = dict(record)
+        for item in self.iter_items(row, ordinal - 1):
+            if item['rollout_ordinal'] != ordinal:
+                break
+            if item['item_id'] != item_id:
+                continue
+            text = item_text(item['data']) if item['item_type'] in MESSAGE_TYPES and isinstance(item['data'], dict) else ''
+            for index, reference in enumerate(image_references(item, text)):
+                if index == position:
+                    return read_reference(reference, self.image_links.roots(row))
+            break
+        raise FileNotFoundError(IMAGE_NOT_FOUND)
 
     def iter_items(self, row, after=-1, limit=None):
         if self.history_items_available:
@@ -490,9 +547,51 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        """Accept save and open requests from the local history page.
+
+        Params: None.
+        Returns: None; writes a JSON response.
+        """
+        host = self.headers.get('Host', '').lower()
+        origin = self.headers.get('Origin')
+        if host.split(':')[0] not in ('127.0.0.1', 'localhost') or origin != f'http://{host}':
+            self.respond(403, {'error': '仅允许从本地历史查询页面操作导出文件'})
+            return
+        export_route, open_route = '/api/exports', '/api/exports/open'
+        if self.path not in (export_route, open_route):
+            self.respond(404, {'error': '页面不存在'})
+            return
+        try:
+            if self.headers.get_content_type() != 'application/json':
+                raise ValueError('导出请求必须使用 JSON')
+            length = int(self.headers.get('Content-Length', 0))
+            if length <= 0:
+                raise ValueError('导出请求缺少正文')
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise ValueError('导出请求格式不正确')
+            exports = self.server.exports
+            if self.path == export_route:
+                response = exports.save_to_downloads(data.get('filename'), data.get('text'), data.get('images'))
+            else:
+                response = exports.open_export(data.get('export_id'), data.get('action'))
+            self.respond(200, response)
+        except ValueError as error:
+            self.respond(400, {'error': str(error)})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except FileNotFoundError as error:
+            LOG.warning('Export resource unavailable route=%s error=%s', self.path, error)
+            self.respond(404, {'error': str(error)})
+        except Exception:
+            LOG.exception('Export request failed route=%s', self.path)
+            self.respond(500, {'error': '本地文件操作失败，请查看程序运行日志'})
 
     def do_GET(self):
         host = self.headers.get('Host', '').split(':')[0].lower()
@@ -516,7 +615,12 @@ class Handler(BaseHTTPRequestHandler):
                 items = list(store.iter_items(row, after, size + 1))
                 has_more = len(items) > size
                 items = items[:size]
+                for item in items:
+                    store.describe_images(row, item)
                 self.respond(200, dict(thread={k: row.get(k) for k in ('id', 'title', 'cwd', 'project_name', 'created_at', 'updated_at', 'archived', 'model', 'rollout_path')}, items=items, has_more=has_more, next_cursor=items[-1]['rollout_ordinal'] if items else after))
+            elif route.path == IMAGE_ROUTE:
+                image, mime = store.read_image(self.path)
+                self.respond(200, image, mime)
             elif route.path in ('/', '/index.html', '/app.js', '/style.css'):
                 name = 'index.html' if route.path == '/' else route.path[1:]
                 mime = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css'}[Path(name).suffix]
@@ -551,6 +655,7 @@ def main():
         LOG.error('Startup failed: %s', error)
         return 1
     server.store = store
+    server.exports = ExportManager(store.read_image)
     store.worker.start()
     url = f'http://127.0.0.1:{server.server_port}'
     LOG.info('Ready url=%s codex_home=%s index=%s', url, store.home, store.cache_path)
