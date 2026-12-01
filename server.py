@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from exports import ExportManager, open_local_path
-from history_files import file_references, open_history_path, resolve_reference
+from history_files import file_references, resolve_reference
 from history_images import IMAGE_NOT_FOUND, IMAGE_ROUTE, image_references, is_local_image_source, read_reference
 from history_links import HistoryLinks
 
@@ -372,7 +372,7 @@ class HistoryStore:
         if action == FILE_CHECK:
             return {'available': True}
         if action == FILE_OPEN:
-            open_history_path(path)
+            open_local_path(path, fallback_to_notepad=False)
         else:
             open_local_path(path.parent)
         LOG.info('History file opened action=%s path=%s', action, path)

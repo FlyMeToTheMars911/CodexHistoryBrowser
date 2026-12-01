@@ -8,12 +8,13 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from history_files import file_references, open_history_path
+from exports import NO_FILE_ASSOCIATION, open_local_path
+from history_files import file_references
 from server import Handler, HistoryStore
 
 
@@ -49,20 +50,28 @@ class HistoryFileReferenceTest(unittest.TestCase):
                 reference, = file_references(markup)
                 self.assertEqual((reference.markup, reference.source, reference.label), (markup, source, label))
 
-    def test_windows_uses_file_association_for_archive_and_editor_for_script(self):
-        archive, script = Path('E:/workspace/bundle.7z'), Path('E:/workspace/setup.cmd')
-        with (patch('history_files.sys.platform', 'win32'),
-              patch('history_files.open_local_path') as open_associated,
-              patch('history_files.subprocess.Popen') as launch):
-            open_history_path(archive)
-            open_associated.assert_called_once_with(archive)
+    def test_windows_uses_the_system_default_for_each_file_type(self):
+        paths = [Path('E:/workspace') / name for name in ('bundle.7z', 'Example.java', 'setup.cmd', 'tool.lnk')]
+        with (patch('exports.sys.platform', 'win32'),
+              patch('exports.os.startfile', create=True) as startfile,
+              patch('exports.subprocess.Popen') as launch):
+            for path in paths:
+                open_local_path(path, fallback_to_notepad=False)
+            self.assertEqual(startfile.call_args_list, [call(str(path)) for path in paths])
             launch.assert_not_called()
 
-            open_history_path(script)
-            open_associated.assert_called_once()
-            launch.assert_called_once()
-            editor, argument = launch.call_args.args[0]
-            self.assertEqual((Path(editor).name, argument), ('notepad.exe', str(script)))
+    def test_windows_without_a_default_association_reports_it(self):
+        error = OSError('No file association')
+        error.winerror = NO_FILE_ASSOCIATION
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch('exports.sys.platform', 'win32'),
+              patch('exports.os.startfile', create=True, side_effect=error),
+              patch('exports.subprocess.Popen') as launch):
+            path = Path(temporary) / 'example.unassociated'
+            path.touch()
+            with self.assertRaisesRegex(ValueError, '默认打开方式'):
+                open_local_path(path, fallback_to_notepad=False)
+            launch.assert_not_called()
 
 
 class HistoryFileApiTest(unittest.TestCase):
@@ -115,15 +124,14 @@ class HistoryFileApiTest(unittest.TestCase):
     def test_existing_file_can_be_opened_or_revealed_and_is_checked_again(self):
         missing, present = self.file_items()
         self.assertEqual((missing['label'], present['label'], present['start_utf16']), ('已移走', '查看文件', 3))
-        with patch('server.open_history_path') as open_file, patch('server.open_local_path') as open_folder:
+        with patch('server.open_local_path') as open_path:
             self.assertEqual(self.post('check', present['key']), {'available': True})
-            open_file.assert_not_called()
-            open_folder.assert_not_called()
+            open_path.assert_not_called()
 
             self.assertEqual(self.post('file', present['key']), {'opened': True})
             self.assertEqual(self.post('folder', present['key']), {'opened': True})
-            open_file.assert_called_once_with(self.target)
-            open_folder.assert_called_once_with(self.project)
+            self.assertEqual(open_path.call_args_list,
+                             [call(self.target, fallback_to_notepad=False), call(self.project)])
 
             self.target.unlink()
             for action, reference in [('check', missing), ('file', present), ('folder', present)]:
@@ -132,12 +140,11 @@ class HistoryFileApiTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, 404)
             self.missing.touch()
             self.assertEqual(self.post('check', missing['key']), {'available': True})
-            open_file.assert_called_once()
-            open_folder.assert_called_once()
+            self.assertEqual(open_path.call_count, 2)
 
     def test_endpoint_rejects_cross_origin_forged_keys_and_direct_paths(self):
         _, present = self.file_items()
-        with patch('server.open_history_path') as open_file:
+        with patch('server.open_local_path') as open_file:
             with self.assertRaises(HTTPError) as cross_origin:
                 self.post('file', present['key'], origin='https://example.invalid')
             self.assertEqual(cross_origin.exception.code, 403)

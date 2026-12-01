@@ -4,12 +4,9 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
-import sys
 from urllib.parse import unquote, urlsplit
 
-from exports import RESERVED_FILENAME, WINDOWS_PLATFORM, open_local_path
+from exports import RESERVED_FILENAME
 from history_images import MARKDOWN_ESCAPE, URI_SCHEME, WINDOWS_DRIVE
 
 
@@ -34,16 +31,6 @@ MENTION = re.compile(
     r'(?P<quote>[\'\"])(?P<quoted>' + ABSOLUTE_START + r'[^\'\"\r\n]*)(?P=quote)|'
     r'(?<![A-Za-z0-9_./\\])(?P<bare>' + ABSOLUTE_START + r'[^\s`<>\[\]{}*|\'\"，。！？；、：]+)'
 )
-ASSOCIATED_SUFFIXES = frozenset((
-    '.7z', '.avif', '.bmp', '.bz2', '.csv', '.doc', '.docx', '.epub', '.gif', '.gz', '.heic', '.htm',
-    '.html', '.ico', '.jpeg', '.jpg', '.m4a', '.md', '.mkv', '.mov', '.mp3', '.mp4', '.odf', '.odp',
-    '.ods', '.odt', '.ogg', '.pdf', '.png', '.ppt', '.pptx', '.rar', '.rtf', '.svg', '.tar', '.tif',
-    '.tiff', '.tsv', '.txt', '.wav', '.webm', '.webp', '.xls', '.xlsx', '.xz', '.zip',
-))
-LAUNCHER_SUFFIXES = frozenset((
-    '.app', '.appref-ms', '.application', '.com', '.cpl', '.desktop', '.dll', '.exe', '.hta', '.inf',
-    '.jar', '.lnk', '.msc', '.msi', '.msp', '.pif', '.reg', '.scf', '.scr', '.sys', '.url', '.website',
-))
 
 
 @dataclass(frozen=True)
@@ -218,30 +205,3 @@ def resolve_reference(source, roots):
         except (OSError, ValueError, RuntimeError):
             continue
     return None
-
-
-def open_history_path(path):
-    """Open a resolved chat file through its associated viewer or a text editor.
-
-    Params: path -- existing file resolved from a stored reference.
-    Returns: None after requesting the operating system to open the file.
-    """
-    suffix = path.suffix.lower()
-    if suffix in LAUNCHER_SUFFIXES:
-        raise ValueError('此文件类型可通过“打开所在文件夹”定位')
-    if suffix in ASSOCIATED_SUFFIXES:
-        open_local_path(path)
-        return
-    # Script associations can execute the file, so open source files as text.
-    if sys.platform == WINDOWS_PLATFORM:
-        notepad = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'notepad.exe'
-        command = [str(notepad)]
-    elif sys.platform == 'darwin':
-        command = ['/usr/bin/open', '-a', 'TextEdit']
-    else:
-        editors = ('gnome-text-editor', 'gedit', 'kate', 'mousepad', 'xed', 'leafpad')
-        program = next((entry for name in editors if (entry := shutil.which(name))), None)
-        if program is None:
-            raise OSError('未找到可用的文本编辑器，请通过“打开所在文件夹”定位')
-        command = [program]
-    subprocess.Popen([*command, str(path)])

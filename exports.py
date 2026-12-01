@@ -60,10 +60,10 @@ def downloads_directory():
     return Path.home() / 'Downloads'
 
 
-def open_local_path(path):
-    """Open a local export or directory with an operating system application.
+def open_local_path(path, *, fallback_to_notepad=True):
+    """Open a local file or directory through the operating system.
 
-    Params: path -- verified export or its containing directory.
+    Params: path -- verified local path; fallback_to_notepad -- use Notepad if Windows has no file association.
     Returns: None.
     """
     if sys.platform == WINDOWS_PLATFORM:
@@ -72,6 +72,8 @@ def open_local_path(path):
         except OSError as error:
             if getattr(error, 'winerror', None) != NO_FILE_ASSOCIATION or not path.is_file():
                 raise
+            if not fallback_to_notepad:
+                raise ValueError('系统尚未为此文件类型设置默认打开方式') from error
             notepad = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'notepad.exe'
             subprocess.Popen([str(notepad), str(path)])
     else:
